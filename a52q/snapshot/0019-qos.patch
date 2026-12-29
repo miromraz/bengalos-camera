@@ -1,0 +1,23 @@
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -1426,4 +1426,20 @@
+             .build()
+             .expect("Missing GStreamer Bad Plug-ins");
++        if main30 {
++            // The preview has its own leaky queue. Don't let a late display
++            // make the common transforms discard frames meant for the file.
++            let pad = wrappercamerabinsrc
++                .static_pad("vfsrc")
++                .ok_or_else(|| glib::bool_error!("Missing viewfinder output"))?;
++            pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| {
++                if info.event().is_some_and(|e| e.type_() == gst::EventType::Qos) {
++                    log::trace!("Isolated viewfinder QoS");
++                    gst::PadProbeReturn::Drop
++                } else {
++                    gst::PadProbeReturn::Ok
++                }
++            })
++            .ok_or_else(|| glib::bool_error!("Failed to isolate viewfinder QoS"))?;
++        }
+ 
+         Ok(wrappercamerabinsrc)

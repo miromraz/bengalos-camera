@@ -1,0 +1,43 @@
+--- a/sunfish/camera-demo/camera.py
++++ b/sunfish/camera-demo/camera.py
+@@ -647,7 +647,13 @@
+     if gpu:
+         limit = ("videorate drop-only=true ! video/x-raw,framerate=30/1 ! "
+                  if VIDEO_RATES[quality] > 30 else "")
+-        preview = LEAKY + limit + GPU_SINK
++        sink = GPU_SINK
++        if quality == "4K30" and size and Gst.ElementFactory.find("sunfishlive"):
++            # Half of it is more than the screen shows. Whole, the GPU writes and reads again 37 MB for
++            # every picture, in the time the stabiliser needs.
++            sink = sink.replace("glcolorconvert", f"sunfishlive ! {GL},width={size[0] // 2},"
++                                                  f"height={size[1] // 2},pixel-aspect-ratio=1/1")
++        preview = LEAKY + limit + sink
+     scaled = (f"videocrop name=zoom ! videoscale add-borders=false ! video/x-raw,format=NV12,width={width},"
+               f"height={height},pixel-aspect-ratio=1/1 ! ")
+     if kind == "timelapse":
+--- a/sunfish/camera-demo/test_modes.py
++++ b/sunfish/camera-demo/test_modes.py
+@@ -1394,6 +1394,13 @@
+             assert ("capssetter" in line) == lie, line
+             assert ("video_bitrate=24000000" in line) == lie, line
+             assert ("video_bitrate=48000000" in line) == (name == "4K30" and not old), line
++    # The viewfinder of a 4K recording is half its size, given the element that makes it so.
++    for there, name, size, wanted in ((True, "4K30", (4032, 2272), "sunfishlive ! video/x-raw(memory:GLMemory),width=2016,height=1136,"),
++                                      (False, "4K30", (4032, 2272), "glcolorconvert"), (True, "1080p60", (2016, 1136), "glcolorconvert")):
++        with patch.object(camera.Gst.ElementFactory, "find", lambda _name: there), patch.object(
++                camera, "GPU_SINK", "glupload ! glcolorconvert ! gtk4paintablesink name=paintable"):
++            line = camera.video_description("", quality=name, size=size, gpu=True)
++        assert ("! " + wanted) in line and ("sunfishlive" in line) == ("sunfishlive" in wanted), line
+     # The encoder is told the true rate of slow motion, and stock's bitrate for it: it spreads the bits over that rate.
+     for name, rate in (("1080p120", 120), ("720p240", 240)):
+         line = camera.video_description("", kind="slowmo", quality=name, size=(640, 360))
+--- a/sunfish/camera-video/gstlive.cpp
++++ b/sunfish/camera-video/gstlive.cpp
+@@ -334,6 +334,7 @@
+   std::string look, tables, error;
+   bool front;
+   { std::lock_guard<std::mutex> lock(s.mutex); look = s.look; tables = s.tables; front = s.front; s.usable = false; }
++  if (look.empty()) return TRUE;    // only size and zoom are wanted
+   auto models = std::make_unique<NightModels>();
+   LiveLook seen;
+   if (seen.load(look, error) && models->load(tables, front, error) && !models->tuning.photo()) error = "no photo tables";

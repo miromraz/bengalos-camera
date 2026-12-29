@@ -1,0 +1,11 @@
+--- a/spa/plugins/libcamera/libcamera-source.cpp
++++ b/spa/plugins/libcamera/libcamera-source.cpp
+@@ -770,6 +770,8 @@
+ 	const auto &id = impl->camera->id();
+ 	if (format.media_subtype != SPA_MEDIA_SUBTYPE_raw ||
+ 	    (id != "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@2d" &&
++	     id != "/base/soc@0/cci@ac4a000/i2c-bus@1/camera@2d" &&
++	     id != "/base/soc@0/cci@ac4b000/i2c-bus@0/camera@3f" &&
+ 	     id != "/base/soc@0/cci@ac4b000/i2c-bus@0/camera@1a"))
+ 		return false;
+ 	const auto &raw = format.info.raw;

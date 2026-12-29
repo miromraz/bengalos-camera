@@ -1,0 +1,20 @@
+[Unit]
+Description=a52q stock AF socket
+
+[Socket]
+ListenStream=/run/a52q-3a/af.sock
+# other tuning: config-af.json "variants"
+ListenStream=/run/a52q-3a/af-video.sock
+ListenStream=/run/a52q-3a/af-samsung.sock
+ListenStream=/run/a52q-3a/af-samsung-video.sock
+# the main camera's 4624x2604 mode: "wide" in the config's "cameras"
+ListenStream=/run/a52q-3a/af-wide.sock
+ListenStream=/run/a52q-3a/af-wide-video.sock
+ListenStream=/run/a52q-3a/af-wide-samsung.sock
+ListenStream=/run/a52q-3a/af-wide-samsung-video.sock
+# the user libcamera runs as
+SocketGroup=video
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

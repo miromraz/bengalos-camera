@@ -1,0 +1,30 @@
+[Unit]
+Description=a52q stock AF + PDLib daemon (original libraries in a bionic chroot)
+ConditionPathExists=/var/lib/a52q-3a/root/h/af-build/harness3a
+Requires=a52q-3a-af.socket
+
+[Service]
+RootDirectory=/var/lib/a52q-3a/root
+BindReadOnlyPaths=/usr
+MountAPIVFS=yes
+# PDLib works in the run directory and keeps its adaptive data in the state one
+RuntimeDirectory=a52q-3a-af
+StateDirectory=a52q-3a-af
+BindPaths=/var/lib/a52q-3a-af:/data/vendor/camera
+ExecStartPre=/usr/bin/cp /h/pd/pdlib-init.bin /h/pd/pdaf2d-cal.bin /run/a52q-3a-af/
+ExecStart=/usr/bin/python3 -B /h/daemon.py --config /h/af/config-af.json
+Environment=A52Q_TOOLS=/h/tools
+# below the exposure daemon (-10), which has to answer within the frame
+Nice=-5
+# the module's EEPROM (73-a52q-camera-eeprom.rules)
+SupplementaryGroups=video
+# not DynamicUser: with StateDirectory and PrivatePIDs systemd 261 fails with 226/NAMESPACE
+User=a52q-3a
+ProtectSystem=strict
+PrivateTmp=yes
+# bionic32 needs TIDs <= 65535 (systemd >= 257)
+PrivatePIDs=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+TimeoutStopSec=40

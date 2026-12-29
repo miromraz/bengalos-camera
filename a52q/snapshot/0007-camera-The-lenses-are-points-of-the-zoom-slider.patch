@@ -1,0 +1,432 @@
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 33ee090..9e58944 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -174,7 +174,7 @@ mod imp {
+             let actions: [(&str, fn(&super::Camera)); 5] = [
+                 ("plus|equal|KP_Add", |obj| obj.zoom_by(1.25)),
+                 ("minus|KP_Subtract", |obj| obj.zoom_by(0.8)),
+-                ("0|KP_0", |obj| obj.zoom_by(0.0)),
++                ("0|KP_0", |obj| obj.zoom_to(1.0)),
+                 ("l", |obj| obj.imp().camera_tools.select_next_lens()),
+                 ("f", |obj| {
+                     let overlay = &obj.imp().overlay;
+@@ -518,7 +518,7 @@ impl Camera {
+             zoom_start,
+             move |gesture, _| {
+                 gesture.set_state(gtk::EventSequenceState::Claimed);
+-                zoom_start.set(obj.imp().viewfinder.zoom());
++                zoom_start.set(obj.imp().camera_tools.zoom());
+             }
+         ));
+         pinch.connect_scale_changed(glib::clone!(
+@@ -526,6 +526,11 @@ impl Camera {
+             self,
+             move |_, scale| obj.imp().camera_tools.set_zoom(zoom_start.get() * scale)
+         ));
++        pinch.connect_end(glib::clone!(
++            #[weak(rename_to = obj)]
++            self,
++            move |_, _| obj.imp().camera_tools.settle_zoom()
++        ));
+         imp.overlay.add_controller(pinch);
+ 
+         let tap = gtk::GestureClick::new();
+@@ -553,9 +558,14 @@ impl Camera {
+         imp.overlay.add_controller(hold);
+     }
+ 
++    fn zoom_to(&self, zoom: f64) {
++        let tools = &self.imp().camera_tools;
++        tools.set_zoom(zoom);
++        tools.settle_zoom();
++    }
++
+     fn zoom_by(&self, factor: f64) {
+-        let imp = self.imp();
+-        imp.camera_tools.set_zoom(imp.viewfinder.zoom() * factor);
++        self.zoom_to(self.imp().camera_tools.zoom() * factor);
+     }
+ 
+     /// Focuses and meters on a point of the overlay, for some seconds or until the
+diff --git a/src/widgets/camera_tools.rs b/src/widgets/camera_tools.rs
+index 0bdc5ce..356b0f7 100644
+--- a/src/widgets/camera_tools.rs
++++ b/src/widgets/camera_tools.rs
+@@ -42,6 +42,18 @@ impl Lens {
+         format!("{}×", (factor * zoom * 10.0).round() / 10.0)
+     }
+ 
++    /// The lens that a slide or a pinch which ends at a zoom changes to.
++    ///
++    /// Stock's: 0.5× is the ultra-wide lens, which has no zoom of its own, and from
++    /// 1× on the main one. Between them it is the one that is not in use.
++    fn after(self, zoom: f64) -> Option<Self> {
++        match self {
++            Self::Main if zoom < 0.999 => Some(Self::UltraWide),
++            Self::UltraWide if zoom > 0.501 => Some(Self::Main),
++            _ => None,
++        }
++    }
++
+     /// What stands on the button of the lens.
+     fn label(self, zoom: f64) -> String {
+         match self {
+@@ -51,6 +63,10 @@ impl Lens {
+     }
+ }
+ 
++/// The zoom of the front camera's narrow angle, which stock starts with: its full
++/// picture is 3264 pixels wide, this one 2640.
++const NARROW_ANGLE: f64 = 3264.0 / 2640.0;
++
+ /// The analogue gain of the main camera at ISO 100, as stock sets it.
+ const MAIN_ISO100_GAIN: f64 = 3.797;
+ 
+@@ -105,6 +121,8 @@ mod imp {
+ 
+         pub viewfinder: OnceCell<aperture::Viewfinder>,
+         pub lenses: RefCell<Vec<(Lens, aperture::Camera, gtk::ToggleButton)>>,
++        /// The angles of the front camera, for pictures
++        pub angles: RefCell<Vec<(f64, gtk::ToggleButton)>>,
+         /// The "Auto" buttons of the manual controls
+         pub autos: RefCell<Vec<(Control, gtk::ToggleButton)>>,
+         pub ratio: OnceCell<gio::SimpleAction>,
+@@ -144,17 +162,57 @@ mod imp {
+             self.zoom.connect_value_changed(glib::clone!(
+                 #[weak]
+                 obj,
+-                move |zoom| {
+-                    let imp = obj.imp();
+-                    if let Some(viewfinder) = imp.viewfinder.get() {
+-                        viewfinder.set_zoom(10f64.powf(zoom.value()));
+-                    }
+-                    obj.update_lens_labels();
+-                    if imp.revealer.reveals_child() {
+-                        obj.hide_later();
++                move |zoom| obj.on_zoom_changed(10f64.powf(zoom.value()))
++            ));
++
++            // The end of a slide. The scale's own gesture claims the touch, so
++            // another gesture would not see it.
++            let release = gtk::EventControllerLegacy::new();
++            release.set_propagation_phase(gtk::PropagationPhase::Capture);
++            release.connect_event(glib::clone!(
++                #[weak]
++                obj,
++                #[upgrade_or]
++                glib::Propagation::Proceed,
++                move |_, event| {
++                    if matches!(
++                        event.event_type(),
++                        gtk::gdk::EventType::ButtonRelease | gtk::gdk::EventType::TouchEnd
++                    ) {
++                        glib::idle_add_local_once(move || obj.settle_zoom());
+                     }
++                    glib::Propagation::Proceed
+                 }
+             ));
++            self.zoom_scale.add_controller(release);
++
++            let mut angles: Vec<(f64, gtk::ToggleButton)> = vec![];
++            for (zoom, icon, tooltip) in [
++                (1.0, "system-users-symbolic", gettext("Wide Angle")),
++                (
++                    NARROW_ANGLE,
++                    "avatar-default-symbolic",
++                    gettext("Narrow Angle"),
++                ),
++            ] {
++                let button = gtk::ToggleButton::builder()
++                    .icon_name(icon)
++                    .tooltip_text(tooltip)
++                    .valign(gtk::Align::Center)
++                    .css_classes(["osd", "lens"])
++                    .active(zoom > 1.0)
++                    .visible(false)
++                    .build();
++                button.set_group(angles.first().map(|(_, button)| button));
++                button.connect_toggled(glib::clone!(
++                    #[weak]
++                    obj,
++                    move |_| obj.update_angle()
++                ));
++                self.lens_box.append(&button);
++                angles.push((zoom, button));
++            }
++            self.angles.replace(angles);
+ 
+             self.manual_button.connect_toggled(glib::clone!(
+                 #[weak]
+@@ -234,6 +292,7 @@ impl CameraTools {
+                     .ratio_button
+                     .set_sensitive(!viewfinder.is_recording());
+                 obj.update_active_lens();
++                obj.update_zoom_range();
+             }
+         ));
+         self.update_camera();
+@@ -249,14 +308,10 @@ impl CameraTools {
+ 
+     /// The camera of the main lens, if there is a button for each of several.
+     pub fn main_camera(&self) -> Option<aperture::Camera> {
+-        let lenses = self.imp().lenses.borrow();
+-        if lenses.len() < 2 {
++        if self.imp().lenses.borrow().len() < 2 {
+             return None;
+         }
+-        lenses
+-            .iter()
+-            .find(|(lens, _, _)| *lens == Lens::Main)
+-            .map(|(_, camera, _)| camera.clone())
++        self.lens_camera(Lens::Main)
+     }
+ 
+     /// Makes a button for each lens.
+@@ -294,6 +349,8 @@ impl CameraTools {
+         }
+         imp.lenses.replace(lenses);
+         self.update_active_lens();
++        self.update_zoom_range();
++        self.update_angle();
+     }
+ 
+     pub fn select_next_lens(&self) {
+@@ -337,8 +394,15 @@ impl CameraTools {
+         let current = lenses.iter().find(|(_, c, _)| Some(c) == camera.as_ref());
+ 
+         // The front camera has no other lens.
++        let has_angles = self.is_phone_front() && !imp.is_video.get();
++        for (_, button) in imp.angles.borrow().iter() {
++            button.set_visible(has_angles);
++        }
++        for (_, _, button) in lenses.iter() {
++            button.set_visible(current.is_some());
++        }
+         imp.lens_box
+-            .set_visible(lenses.len() > 1 && current.is_some());
++            .set_visible(has_angles || lenses.len() > 1 && current.is_some());
+         if let Some((_, _, button)) = current {
+             button.set_active(true);
+         }
+@@ -351,6 +415,134 @@ impl CameraTools {
+         self.update_lens_labels();
+     }
+ 
++    /// The least and the most zoom of the slider with the current camera.
++    ///
++    /// As stock, but for one thing: another lens needs another stream, so a recording
++    /// stays with its own. Macro has no zoom, the front camera has two angles.
++    fn zoom_range(&self) -> (f64, f64) {
++        let imp = self.imp();
++        let viewfinder = imp.viewfinder.get().unwrap();
++        let lens = self.lens();
++        let has_both = [Lens::UltraWide, Lens::Main]
++            .iter()
++            .all(|lens| self.lens_camera(*lens).is_some());
++
++        match lens {
++            Some(Lens::Macro) => (1.0, 1.0),
++            None if self.is_phone_front() => (1.0, 1.0),
++            Some(Lens::UltraWide) if !has_both || viewfinder.is_recording() => (0.5, 0.5),
++            Some(Lens::UltraWide) => (0.5, viewfinder.max_zoom()),
++            Some(Lens::Main) if has_both && !viewfinder.is_recording() => {
++                (0.5, viewfinder.max_zoom())
++            }
++            _ => (1.0, viewfinder.max_zoom()),
++        }
++    }
++
++    fn update_zoom_range(&self) {
++        let imp = self.imp();
++        let (min, max) = self.zoom_range();
++
++        imp.zoom_scale.clear_marks();
++        for zoom in [min, 1.0, 2.0, 4.0, max] {
++            if (min..=max).contains(&zoom) {
++                imp.zoom_scale.add_mark(
++                    zoom.log10(),
++                    gtk::PositionType::Bottom,
++                    Some(&Lens::Main.zoom_label(zoom)),
++                );
++            }
++        }
++        imp.zoom.configure(
++            self.lens_zoom().log10(),
++            min.log10(),
++            max.log10(),
++            0.02,
++            0.1,
++            0.0,
++        );
++    }
++
++    /// The zoom of what the viewfinder shows, 1 is the whole picture of the main lens.
++    fn lens_zoom(&self) -> f64 {
++        match self.lens() {
++            Some(Lens::UltraWide) => 0.5,
++            _ => self.imp().viewfinder.get().map_or(1.0, |v| v.zoom()),
++        }
++    }
++
++    /// The zoom of the slider: also between the lenses, 0.5 to 1.
++    pub fn zoom(&self) -> f64 {
++        10f64.powf(self.imp().zoom.value())
++    }
++
++    fn on_zoom_changed(&self, zoom: f64) {
++        let imp = self.imp();
++
++        // Stock changes to the main lens during the slide, but not back.
++        if self.lens() == Some(Lens::UltraWide) {
++            if zoom >= 1.0 {
++                self.settle_zoom();
++            }
++        } else if let Some(viewfinder) = imp.viewfinder.get() {
++            viewfinder.set_zoom(zoom);
++        }
++        self.update_lens_labels();
++        if imp.revealer.reveals_child() {
++            self.hide_later();
++        }
++    }
++
++    /// The end of a slide or a pinch
++    pub fn settle_zoom(&self) {
++        let imp = self.imp();
++        let zoom = self.zoom();
++        let Some(other) = self.lens().and_then(|lens| lens.after(zoom)) else {
++            return;
++        };
++        if let Some(camera) = self.lens_camera(other) {
++            self.emit_by_name::<()>("lens-selected", &[&camera]);
++        }
++        // Refused while a picture is taken; else it is that of the new lens already.
++        imp.zoom.set_value(self.lens_zoom().log10());
++    }
++
++    /// Whether it is the front camera of a phone, and can crop.
++    fn is_phone_front(&self) -> bool {
++        let imp = self.imp();
++        let Some(viewfinder) = imp.viewfinder.get() else {
++            return false;
++        };
++        !imp.lenses.borrow().is_empty()
++            && viewfinder.max_zoom() > 1.0
++            && viewfinder
++                .camera()
++                .is_some_and(|camera| camera.location() == aperture::CameraLocation::Front)
++    }
++
++    /// Stock's front camera has two angles for pictures, and the wide one for videos.
++    fn update_angle(&self) {
++        let imp = self.imp();
++
++        if !self.is_phone_front() {
++            return;
++        }
++        let angles = imp.angles.borrow();
++        let zoom = angles
++            .iter()
++            .find(|(_, button)| button.is_active() && !imp.is_video.get())
++            .map_or(1.0, |(zoom, _)| *zoom);
++        imp.viewfinder.get().unwrap().set_zoom(zoom);
++    }
++
++    fn lens_camera(&self, lens: Lens) -> Option<aperture::Camera> {
++        let lenses = self.imp().lenses.borrow();
++        lenses
++            .iter()
++            .find(|(other, _, _)| *other == lens)
++            .map(|(_, camera, _)| camera.clone())
++    }
++
+     fn update_lens_labels(&self) {
+         let imp = self.imp();
+         let zoom = imp.viewfinder.get().map_or(1.0, |v| v.zoom());
+@@ -366,19 +558,13 @@ impl CameraTools {
+         let imp = self.imp();
+         let viewfinder = imp.viewfinder.get().unwrap();
+ 
+-        self.hide_page();
+-        imp.zoom
+-            .configure(0.0, 0.0, viewfinder.max_zoom().log10(), 0.02, 0.1, 0.0);
+-        imp.zoom_scale.clear_marks();
+-        let lens = self.lens().unwrap_or(Lens::Main);
+-        for zoom in [1.0, 2.0, 4.0, viewfinder.max_zoom()] {
+-            imp.zoom_scale.add_mark(
+-                f64::log10(zoom),
+-                gtk::PositionType::Bottom,
+-                Some(&lens.zoom_label(zoom)),
+-            );
++        self.update_zoom_range();
++        // The slider stays when it was what changed the lens.
++        if !self.shows_zoom() || imp.zoom.upper() <= imp.zoom.lower() {
++            self.hide_page();
+         }
+         self.update_active_lens();
++        self.update_angle();
+ 
+         while let Some(child) = imp.manual_grid.first_child() {
+             imp.manual_grid.remove(&child);
+@@ -498,7 +684,7 @@ impl CameraTools {
+         if !imp.manual_button.is_active() {
+             self.show_page("zoom");
+         }
+-        imp.zoom.set_value(zoom.max(1.0).log10());
++        imp.zoom.set_value(zoom.log10());
+     }
+ 
+     /// Shows the exposure compensation, for a point that was tapped.
+@@ -515,9 +701,16 @@ impl CameraTools {
+     }
+ 
+     pub fn shows_exposure(&self) -> bool {
++        self.shows("exposure")
++    }
++
++    fn shows_zoom(&self) -> bool {
++        self.shows("zoom")
++    }
++
++    fn shows(&self, page: &str) -> bool {
+         let imp = self.imp();
+-        imp.revealer.reveals_child()
+-            && imp.stack.visible_child_name().as_deref() == Some("exposure")
++        imp.revealer.reveals_child() && imp.stack.visible_child_name().as_deref() == Some(page)
+     }
+ 
+     /// The exposure compensation of a tapped point ends with it, unless it was set
+@@ -537,7 +730,7 @@ impl CameraTools {
+     fn show_page(&self, name: &str) {
+         let imp = self.imp();
+ 
+-        if name == "zoom" && imp.zoom.upper() <= 0.0 {
++        if name == "zoom" && imp.zoom.upper() <= imp.zoom.lower() {
+             return;
+         }
+         imp.stack.set_visible_child_name(name);
+@@ -593,6 +786,8 @@ impl CameraTools {
+             let ratio = action.state().unwrap().get::<String>().unwrap();
+             let other = imp.other_ratio.replace(ratio);
+             action.set_state(&other.to_variant());
++            self.update_active_lens();
++            self.update_angle();
+         }
+     }
+ 
+@@ -622,6 +817,14 @@ mod tests {
+         assert_eq!(Lens::Main.label(2.34), "2.3×");
+         assert_eq!(Lens::UltraWide.label(1.0), "0.5×");
+         assert_eq!(Lens::Macro.zoom_label(2.0), "2×");
++        assert_eq!(Lens::Main.after(0.98), Some(Lens::UltraWide));
++        assert_eq!(Lens::Main.after(0.5), Some(Lens::UltraWide));
++        assert_eq!(Lens::Main.after(1.0), None);
++        assert_eq!(Lens::Main.after(10.0), None);
++        assert_eq!(Lens::UltraWide.after(0.5), None);
++        assert_eq!(Lens::UltraWide.after(0.52), Some(Lens::Main));
++        assert_eq!(Lens::UltraWide.after(3.0), Some(Lens::Main));
++        assert_eq!(Lens::Macro.after(3.0), None);
+         let main = Some(Lens::Main);
+         assert_eq!(
+             control_label(Control::ExposureTime, 10_000.0, main),

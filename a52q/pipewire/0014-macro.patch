@@ -1,0 +1,27 @@
+--- a/spa/plugins/libcamera/libcamera-source.cpp
++++ b/spa/plugins/libcamera/libcamera-source.cpp
+@@ -779,6 +779,15 @@
+ 	       raw.framerate.denom && raw.framerate.num == 30ULL * raw.framerate.denom;
+ }
+ 
++static unsigned int video_buffers(struct impl *impl, const spa_video_info &format)
++{
++	if (!main_video_30(impl, format))
++		return 8;
++	/* Leave more headroom on the Macro path during encoder startup. */
++	const bool macro = impl->camera->id() == "/base/soc@0/cci@ac4b000/i2c-bus@0/camera@3f";
++	return macro ? 24 : 16;
++}
++
+ int spa_libcamera_set_format(struct impl *impl, struct port *port,
+ 		struct spa_video_info *format, bool try_only)
+ {
+@@ -820,7 +829,7 @@
+ 	streamConfig.pixelFormat = info->pix;
+ 	streamConfig.size.width = size->width;
+ 	streamConfig.size.height = size->height;
+-	streamConfig.bufferCount = main_video_30(impl, *format) ? 16 : 8;
++	streamConfig.bufferCount = video_buffers(impl, *format);
+ 
+ 	validation = impl->config->validate();
+ 	if (validation == CameraConfiguration::Invalid)

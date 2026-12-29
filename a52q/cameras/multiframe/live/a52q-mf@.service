@@ -1,0 +1,24 @@
+[Unit]
+Description=a52q stock multi-frame photo libraries (originals, in a bionic root)
+ConditionPathExists=/var/lib/a52q-mf/root/mf/mfhelper
+
+[Service]
+RootDirectory=/var/lib/a52q-mf/root
+MountAPIVFS=yes
+ExecStart=/mf/mfhelper
+Environment=LD_LIBRARY_PATH=/system/lib64
+# requests and answers go over the socket on standard input; the libraries print
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+User=a52q-3a
+# 12 frames took 650 MB under emulation. The photo falls back to one frame, so this process goes first.
+MemoryMax=1200M
+OOMScoreAdjust=800
+RuntimeMaxSec=60
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+TimeoutStopSec=5

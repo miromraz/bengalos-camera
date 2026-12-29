@@ -1,0 +1,59 @@
+diff --git a/data/resources/ui/shortcuts.ui b/data/resources/ui/shortcuts.ui
+index c71f94e..f275bb2 100644
+--- a/data/resources/ui/shortcuts.ui
++++ b/data/resources/ui/shortcuts.ui
+@@ -57,6 +57,12 @@
+             <property name="action-name">win.take-picture</property>
+           </object>
+         </child>
++        <child>
++          <object class="AdwShortcutsItem">
++            <property name="title" translatable="yes">Take Picture While Recording</property>
++            <property name="action-name">win.take-video-picture</property>
++          </object>
++        </child>
+         <child>
+           <object class="AdwShortcutsItem">
+             <property name="title" translatable="yes" context="shortcut window">Show/Hide Composition Guidelines</property>
+diff --git a/src/application.rs b/src/application.rs
+index 4e16964..143ba61 100644
+--- a/src/application.rs
++++ b/src/application.rs
+@@ -140,6 +140,7 @@ impl Application {
+         self.set_accels_for_action("win.preferences", &["<Control>comma"]);
+         self.set_accels_for_action("window.close", &["<Ctrl>w"]);
+         self.set_accels_for_action("win.take-picture", &["t"]);
++        self.set_accels_for_action("win.take-video-picture", &["<Shift>t"]);
+         self.set_accels_for_action("win.toggle-gallery", &["<Control>g"]);
+         self.set_accels_for_action("win.toggle-guidelines", &["c"]);
+     }
+diff --git a/src/widgets/camera_tools.rs b/src/widgets/camera_tools.rs
+index 9cbaaf0..18a70a7 100644
+--- a/src/widgets/camera_tools.rs
++++ b/src/widgets/camera_tools.rs
+@@ -358,6 +358,13 @@ impl CameraTools {
+         if !imp.lens_box.is_visible() || imp.viewfinder.get().unwrap().is_recording() {
+             return;
+         }
++        if self.is_phone_front() {
++            let angles = imp.angles.borrow();
++            if let Some((_, button)) = angles.iter().find(|(_, button)| !button.is_active()) {
++                button.set_active(true);
++            }
++            return;
++        }
+         let next = {
+             let lenses = imp.lenses.borrow();
+             let current = lenses.iter().position(|(_, _, button)| button.is_active());
+diff --git a/src/widgets/window.rs b/src/widgets/window.rs
+index 8e78450..86223f5 100644
+--- a/src/widgets/window.rs
++++ b/src/widgets/window.rs
+@@ -120,6 +120,7 @@ mod imp {
+ 
+                 if let Err(err) = imp.camera.take_picture(format).await {
+                     log::error!("Could not take picture: {err}");
++                    window.action_set_enabled("win.take-video-picture", true);
+                     window.send_toast(&gettext("Could not take picture"));
+                 }
+             });

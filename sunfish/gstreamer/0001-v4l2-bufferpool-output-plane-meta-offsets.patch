@@ -1,0 +1,35 @@
+--- a/sys/v4l2/gstv4l2bufferpool.c
++++ b/sys/v4l2/gstv4l2bufferpool.c
+@@ -502,11 +502,30 @@
+ 
+   /* add metadata to raw video buffers */
+   if (pool->add_videometa) {
+-    GstVideoMeta *videometa =
++    gsize offset[GST_VIDEO_MAX_PLANES];
++    GstVideoMeta *videometa;
++    gint i;
++
++    memcpy (offset, info->offset, sizeof (offset));
++
++    /* With one memory per plane, each plane offset must be the start of its
++     * memory. Capture memories are resized to the plane size on dequeue, but
++     * output memories keep the full plane length, which the driver may pad
++     * past the visible plane (e.g. to whole rows of encoder blocks). */
++    if (V4L2_TYPE_IS_OUTPUT (obj->type) && group != NULL &&
++        (obj->mode == GST_V4L2_IO_MMAP || obj->mode == GST_V4L2_IO_DMABUF) &&
++        group->n_mem > 1 && group->n_mem == GST_VIDEO_INFO_N_PLANES (info) &&
++        obj->align.padding_left == 0 && obj->align.padding_top == 0) {
++      for (i = 1; i < group->n_mem; i++)
++        offset[i] = offset[i - 1] + gst_memory_get_sizes (group->mem[i - 1],
++            NULL, NULL);
++    }
++
++    videometa =
+         gst_buffer_add_video_meta_full (newbuf, GST_VIDEO_FRAME_FLAG_NONE,
+         GST_VIDEO_INFO_FORMAT (info), GST_VIDEO_INFO_WIDTH (info),
+         GST_VIDEO_INFO_HEIGHT (info), GST_VIDEO_INFO_N_PLANES (info),
+-        info->offset, info->stride);
++        offset, info->stride);
+     if (videometa)
+       gst_video_meta_set_alignment (videometa, obj->align);
+   }

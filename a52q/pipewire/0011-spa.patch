@@ -1,0 +1,65 @@
+--- a/spa/plugins/libcamera/libcamera-source.cpp
++++ b/spa/plugins/libcamera/libcamera-source.cpp
+@@ -437,7 +437,7 @@
+ 		return res;
+ 
+ 	const auto& bufs = impl->allocator.buffers(stream);
+-	if (bufs.empty() || bufs.size() != count) {
++	if (bufs.empty() || bufs.size() != count || count > MAX_BUFFERS) {
+ 		res = -ENOBUFS;
+ 		goto err;
+ 	}
+@@ -765,6 +765,17 @@
+ 	return 0;
+ }
+ 
++static bool main_video_30(struct impl *impl, const spa_video_info &format)
++{
++	if (format.media_subtype != SPA_MEDIA_SUBTYPE_raw ||
++	    impl->camera->id() != "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@2d")
++		return false;
++	const auto &raw = format.info.raw;
++	return raw.format == SPA_VIDEO_FORMAT_NV12 &&
++	       raw.size.width == 1920 && raw.size.height == 1088 &&
++	       raw.framerate.denom && raw.framerate.num == 30ULL * raw.framerate.denom;
++}
++
+ int spa_libcamera_set_format(struct impl *impl, struct port *port,
+ 		struct spa_video_info *format, bool try_only)
+ {
+@@ -805,7 +816,7 @@
+ 	streamConfig.pixelFormat = info->pix;
+ 	streamConfig.size.width = size->width;
+ 	streamConfig.size.height = size->height;
+-	streamConfig.bufferCount = 8;
++	streamConfig.bufferCount = main_video_30(impl, *format) ? 16 : 8;
+ 
+ 	validation = impl->config->validate();
+ 	if (validation == CameraConfiguration::Invalid)
+@@ -1289,6 +1300,10 @@
+ 		b->h->offset = 0;
+ 		b->h->seq = fmd.sequence;
+ 		b->h->pts = fmd.timestamp;
++		static const bool trace = getenv("A52Q_TRACE_CAMERA_TIMING") != nullptr;
++		if (trace)
++			spa_log_warn(impl->log, "A52frame %u %u %" PRIu64,
++				     port->streamConfig.bufferCount, fmd.sequence, fmd.timestamp);
+ 		b->h->dts_offset = 0;
+ 	}
+ 
+@@ -1559,7 +1574,14 @@
+ 	setup_start_controls(impl);
+ 
+ 	spa_log_info(impl->log, "starting camera %s", impl->camera->id().c_str());
+-	if ((res = impl->camera->start(&impl->initial_controls)) < 0)
++	/* Keep the duration out of the controls cached across quick restarts. */
++	ControlList session = impl->initial_controls;
++	if (main_video_30(impl, *port->current_format) &&
++	    impl->camera->controls().count(&libcamera::controls::FrameDurationLimits)) {
++		session.set(libcamera::controls::FrameDurationLimits, { int64_t(33333), int64_t(33333) });
++		spa_log_info(impl->log, "Main video 30 with %u buffers", port->streamConfig.bufferCount);
++	}
++	if ((res = impl->camera->start(&session)) < 0)
+ 		return res == -EACCES ? -EBUSY : res;
+ 
+ 	impl->camera->requestCompleted.connect(impl, &impl::requestComplete);

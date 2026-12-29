@@ -1,0 +1,346 @@
+diff --git a/aperture/src/camera.rs b/aperture/src/camera.rs
+index 3d75330..b0d1cdc 100644
+--- a/aperture/src/camera.rs
++++ b/aperture/src/camera.rs
+@@ -163,6 +163,21 @@ impl Camera {
+             .collect()
+     }
+ 
++    /// What the autofocus does at the moment.
++    pub(crate) fn focus_state(&self) -> crate::FocusState {
++        let device = self.device();
++        if !device.has_property_with_type("af-state", String::static_type()) {
++            return crate::FocusState::Unknown;
++        }
++        match device.property::<Option<String>>("af-state").as_deref() {
++            Some("idle") => crate::FocusState::Idle,
++            Some("scanning") => crate::FocusState::Scanning,
++            Some("focused") => crate::FocusState::Focused,
++            Some("failed") => crate::FocusState::Failed,
++            _ => crate::FocusState::Unknown,
++        }
++    }
++
+     /// Gets the `serial` of the device
+     ///
+     /// For newer pipewire versions this corresponds to the `target-object` of
+diff --git a/aperture/src/enums.rs b/aperture/src/enums.rs
+index 642b3ba..698012e 100644
+--- a/aperture/src/enums.rs
++++ b/aperture/src/enums.rs
+@@ -18,6 +18,23 @@ pub enum ViewfinderState {
+     Error,
+ }
+ 
++/// What the autofocus of a camera does.
++#[derive(Default, Debug, Copy, Clone, glib::Enum, PartialEq)]
++#[enum_type(name = "ApertureFocusState")]
++pub enum FocusState {
++    /// The camera does not tell.
++    #[default]
++    Unknown,
++    /// It has nothing to do.
++    Idle,
++    /// It searches.
++    Scanning,
++    /// The picture is sharp.
++    Focused,
++    /// It could not make the picture sharp.
++    Failed,
++}
++
+ /// Describes the possible camera locations for a [`Camera`][crate::Camera].
+ #[derive(Default, Debug, Copy, Clone, glib::Enum, PartialEq)]
+ #[repr(u32)]
+diff --git a/aperture/src/lib.rs b/aperture/src/lib.rs
+index 436a5f4..4ea2891 100644
+--- a/aperture/src/lib.rs
++++ b/aperture/src/lib.rs
+@@ -31,7 +31,7 @@ mod viewfinder;
+ pub use camera::Camera;
+ pub use controls::Control;
+ pub use device_provider::DeviceProvider;
+-pub use enums::{CameraLocation, VideoFormat, ViewfinderState};
++pub use enums::{CameraLocation, FocusState, VideoFormat, ViewfinderState};
+ pub use error::{CaptureError, PipewireError, ProviderError};
+ pub(crate) use pipeline_tee::PipelineTee;
+ pub use utils::{is_h264_encoding_supported, is_hardware_encoding_supported};
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index f673988..264111a 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -43,6 +43,9 @@ mod imp {
+         detect_codes: Cell<bool>,
+         #[property(get, set = Self::set_camera, nullable, explicit_notify)]
+         camera: RefCell<Option<crate::Camera>>,
++        /// What the autofocus of the camera does
++        #[property(get, explicit_notify, default)]
++        pub focus_state: Cell<crate::FocusState>,
+         #[property(get = Self::is_recording, name = "is-recording", type = bool)]
+         pub is_recording_video: RefCell<Option<PathBuf>>,
+         #[property(get, set = Self::set_disable_audio_recording, explicit_notify)]
+@@ -75,7 +78,8 @@ mod imp {
+         pub sent_controls: RefCell<Option<gst::Structure>>,
+         /// Where the picture shows faces, from 0 to 1
+         pub faces: RefCell<Vec<Area>>,
+-        pub faces_handler: RefCell<Option<(gst::Device, glib::SignalHandlerId)>>,
++        /// The handlers of what the camera tells about the picture
++        pub result_handlers: RefCell<Vec<(gst::Device, glib::SignalHandlerId)>>,
+         /// Width and height of pictures and videos in the direction of the sensor
+         pub ratio: Cell<Option<(i32, i32)>>,
+         /// Cut the viewfinder, videos and pictures to that ratio
+@@ -177,7 +181,7 @@ mod imp {
+ 
+             // What was chosen for one camera means little to the next.
+             self.settings.replace(Settings::default());
+-            obj.watch_faces();
++            obj.watch_results();
+ 
+             if obj.is_realized() && matches!(obj.state(), ViewfinderState::Ready) {
+                 obj.start_stream();
+@@ -1457,29 +1461,47 @@ impl Viewfinder {
+         self.send_controls();
+     }
+ 
+-    /// Draws frames around the faces the camera detects from now on.
+-    fn watch_faces(&self) {
++    /// Draws frames around the faces the camera detects from now on, and tells what
++    /// its autofocus does.
++    fn watch_results(&self) {
+         let imp = self.imp();
+ 
+-        if let Some((device, handler)) = imp.faces_handler.take() {
++        for (device, handler) in imp.result_handlers.take() {
+             device.disconnect(handler);
+         }
+-        self.update_faces();
+-
+-        // PipeWire without that property has no faces.
+-        if let Some(device) = self.camera().map(|camera| camera.device())
+-            && device.has_property("faces")
+-        {
+-            let obj = glib::SendWeakRef::from(self.downgrade());
+-            let handler = device.connect_notify(Some("faces"), move |_, _| {
+-                let obj = obj.clone();
+-                glib::MainContext::default().invoke(move || {
+-                    if let Some(obj) = obj.upgrade() {
+-                        obj.update_faces();
+-                    }
++        let results: [(&str, fn(&Self)); 2] = [
++            ("faces", Self::update_faces),
++            ("af-state", Self::update_focus_state),
++        ];
++        for (name, update) in results {
++            update(self);
++
++            // Another PipeWire has not that property.
++            if let Some(device) = self.camera().map(|camera| camera.device())
++                && device.has_property(name)
++            {
++                let obj = glib::SendWeakRef::from(self.downgrade());
++                let handler = device.connect_notify(Some(name), move |_, _| {
++                    let obj = obj.clone();
++                    glib::MainContext::default().invoke(move || {
++                        if let Some(obj) = obj.upgrade() {
++                            update(&obj);
++                        }
++                    });
+                 });
+-            });
+-            imp.faces_handler.replace(Some((device, handler)));
++                imp.result_handlers.borrow_mut().push((device, handler));
++            }
++        }
++    }
++
++    fn update_focus_state(&self) {
++        let state = self
++            .camera()
++            .map(|camera| camera.focus_state())
++            .unwrap_or_default();
++
++        if state != self.imp().focus_state.replace(state) {
++            self.notify_focus_state();
+         }
+     }
+ 
+diff --git a/data/resources/style.css b/data/resources/style.css
+index 2dd7b50..8a64a77 100644
+--- a/data/resources/style.css
++++ b/data/resources/style.css
+@@ -119,6 +119,19 @@ cameratools .lens:checked {
+   animation: focus-ring 250ms ease-out;
+ }
+ 
++.focus-ring.searching {
++  animation: focus-ring 250ms ease-out, focus-search 600ms ease-in-out 250ms infinite alternate;
++}
++
++.focus-ring.failed {
++  border-color: @warning_color;
++  color: @warning_color;
++}
++
++@keyframes focus-search {
++  to { transform: scale(0.88); opacity: 0.6; }
++}
++
+ @keyframes focus-ring {
+   from { transform: scale(1.4); opacity: 0; }
+ }
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 9e58944..088caea 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -13,6 +13,13 @@ use super::CameraControls;
+ use crate::enums::ControlsLayout;
+ use crate::{config, utils};
+ 
++/// Those of Android's CameraX, for a camera that does not tell when it is ready:
++/// how long a tapped point stays, and until the exposure has settled for a lock.
++const SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
++const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
++/// How long it stays from the end of the search. Stock's.
++const RESULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
++
+ mod imp {
+     use std::cell::{Cell, OnceCell, RefCell};
+ 
+@@ -73,6 +80,8 @@ mod imp {
+         pub focus_lock: TemplateChild<gtk::Image>,
+         /// Ends the focus on a point, or locks it
+         pub focus_source: RefCell<Option<glib::SourceId>>,
++        /// Whether the point that was tapped is to stay
++        pub focus_locks: Cell<bool>,
+         #[template_child]
+         pub camera_tools: TemplateChild<crate::CameraTools>,
+ 
+@@ -257,6 +266,11 @@ mod imp {
+                     obj.update_cameras_button(aperture::DeviceProvider::instance());
+                 }
+             ));
++            self.viewfinder.connect_focus_state_notify(glib::clone!(
++                #[weak]
++                obj,
++                move |_| obj.update_focus_ring()
++            ));
+             obj.setup_gestures();
+ 
+             obj.update_state();
+@@ -571,10 +585,6 @@ impl Camera {
+     /// Focuses and meters on a point of the overlay, for some seconds or until the
+     /// next tap.
+     fn focus_at(&self, x: f64, y: f64, lock: bool) -> bool {
+-        // Those of Android's CameraX; the lock waits for the exposure to settle.
+-        const RESET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+-        const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+-
+         let imp = self.imp();
+         // A button that is off lets the tap through.
+         if imp
+@@ -606,9 +616,61 @@ impl Camera {
+         if !lock {
+             imp.camera_tools.show_exposure();
+         }
++        if imp.viewfinder.focus_state() != aperture::FocusState::Unknown {
++            imp.focus_ring.add_css_class("searching");
++        }
++        self.end_focus_later(
++            if lock {
++                LOCK_TIMEOUT
++            } else {
++                SEARCH_TIMEOUT
++            },
++            lock,
++        );
++
++        true
++    }
++
++    /// Shows what the camera tells of the focus on the tapped point.
++    fn update_focus_ring(&self) {
++        use aperture::FocusState::{Failed, Focused, Scanning};
++
++        let imp = self.imp();
++        let state = imp.viewfinder.focus_state();
++        // Without a point it is the camera's own focus. That of a point that is
++        // locked does not change.
++        if imp.focus_source.borrow().is_none() || !matches!(state, Scanning | Focused | Failed) {
++            return;
++        }
+ 
++        for (class, is_set) in [("searching", state == Scanning), ("failed", state == Failed)] {
++            if is_set {
++                imp.focus_ring.add_css_class(class);
++            } else {
++                imp.focus_ring.remove_css_class(class);
++            }
++        }
++        if !imp.focus_locks.get() {
++            self.end_focus_later(
++                if state == Scanning {
++                    SEARCH_TIMEOUT
++                } else {
++                    RESULT_TIMEOUT
++                },
++                false,
++            );
++        }
++    }
++
++    /// Goes back to the camera's own focus and exposure, or locks them.
++    fn end_focus_later(&self, timeout: std::time::Duration, lock: bool) {
++        let imp = self.imp();
++        // A camera that never ends its search is locked as it is.
++        let mut waits = SEARCH_TIMEOUT.as_secs() / LOCK_TIMEOUT.as_secs();
++
++        imp.focus_locks.set(lock);
+         let source = glib::timeout_add_local(
+-            if lock { LOCK_TIMEOUT } else { RESET_TIMEOUT },
++            timeout,
+             glib::clone!(
+                 #[weak(rename_to = obj)]
+                 self,
+@@ -616,12 +678,17 @@ impl Camera {
+                 glib::ControlFlow::Break,
+                 move || {
+                     let imp = obj.imp();
+-                    if lock {
++                    waits = waits.saturating_sub(1);
++                    if lock && waits > 0 && imp.focus_ring.has_css_class("searching") {
++                        return glib::ControlFlow::Continue;
++                    } else if lock {
+                         imp.viewfinder.lock_exposure();
+                         imp.focus_lock.set_visible(true);
+                     } else if imp.camera_tools.shows_exposure() {
+-                        // Not while its brightness is being set
+-                        return glib::ControlFlow::Continue;
++                        // Not while its brightness can be set
++                        imp.focus_source.take();
++                        obj.end_focus_later(std::time::Duration::from_millis(250), false);
++                        return glib::ControlFlow::Break;
+                     } else {
+                         imp.focus_ring.set_visible(false);
+                         imp.viewfinder.reset_focus();
+@@ -632,9 +699,9 @@ impl Camera {
+                 }
+             ),
+         );
+-        imp.focus_source.replace(Some(source));
+-
+-        true
++        if let Some(old) = imp.focus_source.replace(Some(source)) {
++            old.remove();
++        }
+     }
+ 
+     fn hide_focus_ring(&self) {
+@@ -644,6 +711,8 @@ impl Camera {
+             source.remove();
+         }
+         imp.focus_ring.set_visible(false);
++        imp.focus_ring.remove_css_class("searching");
++        imp.focus_ring.remove_css_class("failed");
+         imp.focus_lock.set_visible(false);
+     }
+ 

@@ -1,0 +1,322 @@
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -25,6 +25,47 @@
+ /// PipeWire tells of the cameras one by one, in any order.
+ const DEFAULT_CAMERA_TIMEOUT: u64 = 2;
+ 
++#[path = "av_start.rs"]
++mod av_start;
++
++// camerabin and wrappercamerabinsrc ordinarily start independent TIME
++// segments at the first audio and video buffers. Retain the source PTS
++// and replace those segments at the first common video frame.
++fn common_start(
++    element: &gst::Element,
++    start: std::sync::Arc<av_start::Start>,
++    audio: bool,
++) {
++    use av_start::Action;
++    element.static_pad("src").unwrap().add_probe(
++        gst::PadProbeType::BUFFER,
++        move |pad, info| {
++            let time = info.buffer().and_then(|b| b.pts()).map(|pts| pts.nseconds());
++            match start.buffer(audio, time) {
++                Action::Continue => return gst::PadProbeReturn::Ok,
++                Action::Skip => return gst::PadProbeReturn::Drop,
++                Action::Begin(origin) => {
++                    let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
++                    segment.set_start(gst::ClockTime::from_nseconds(origin));
++                    if pad.push_event(gst::event::Segment::new(&segment)) {
++                        log::debug!("Common recording start, audio={audio}");
++                        return gst::PadProbeReturn::Ok;
++                    }
++                }
++                Action::Error => (),
++            }
++            if let Some(element) = pad.parent_element() {
++                gst::element_error!(
++                    element,
++                    gst::StreamError::Failed,
++                    ("Could not align camera and microphone")
++                );
++            }
++            gst::PadProbeReturn::Drop
++        },
++    );
++}
++
+ mod imp {
+     use std::cell::Cell;
+     use std::cell::OnceCell;
+@@ -67,6 +108,7 @@
+         pub tee: OnceCell<crate::PipelineTee>,
+         pub bus_watch: OnceCell<gst::bus::BusWatchGuard>,
+ 
++        pub(super) av_start: std::sync::Arc<av_start::Start>,
+         pub is_stopping_recording: Cell<bool>,
+         pub is_taking_picture: Cell<bool>,
+         pub is_front_camera: Cell<bool>,
+@@ -331,24 +373,9 @@
+             });
+             camerabin.set_property("viewfinder-filter", &crops[0]);
+ 
+-            let videoconvert_video = if std::env::var_os("A52Q_VIDEO_30").as_deref()
+-                == Some("1".as_ref())
+-            {
+-                // Keep PIX full-range 601 and sRGB transfer. The hardware
+-                // encoder needs specified primaries. Use the sRGB display
+-                // convention downstream only, without claiming calibration.
+-                gst::parse::bin_from_description(
+-                    "capsfilter caps=video/x-raw,format=NV12,colorimetry=1:4:7:0 \
+-                     ! videoconvert ! capsfilter caps=video/x-raw,format=NV12,colorimetry=1:4:7:1",
+-                    true,
+-                )
+-                .expect("Missing GStreamer Base Plug-ins")
+-                .upcast::<gst::Element>()
+-            } else {
+-                gst::ElementFactory::make("videoconvert")
+-                    .build()
+-                    .expect("Missing GStreamer Base Plug-ins")
+-            };
++            let videoconvert_video = gst::ElementFactory::make("videoconvert")
++                .build()
++                .expect("Missing GStreamer Base Plug-ins");
+             // PipeWire variable-rate frames may arrive without duration. At
+             // EOS mp4mux has no next timestamp to subtract and the final
+             // sample falls outside the edit list. Estimate only missing
+@@ -378,6 +405,13 @@
+                     gst::PadProbeReturn::Ok
+                 },
+             );
++            let audio_queue = gst::ElementFactory::make("queue")
++                .property("max-size-time", 1_000_000_000u64)
++                .build()
++                .expect("Missing GStreamer Core Elements");
++            common_start(&audio_queue, self.av_start.clone(), true);
++            common_start(&videoconvert_video, self.av_start.clone(), false);
++            camerabin.set_property("audio-filter", &audio_queue);
+             camerabin.set_property("video-filter", crop_bin(&crops[1], &videoconvert_video));
+ 
+             let caps_video = gst_video::video_make_raw_caps(&[
+@@ -807,6 +841,7 @@
+ 
+         self.set_tags();
+ 
++        imp.av_start.reset(!self.disable_audio_recording());
+         camerabin.emit_by_name::<()>("start-capture", &[]);
+ 
+         Ok(())
+@@ -976,6 +1011,7 @@
+     }
+ 
+     fn cancel_current_operation(&self) {
++        self.imp().av_start.reset(false);
+         let imp = self.imp();
+ 
+         if imp.is_taking_picture.replace(false) {
+@@ -1311,20 +1347,7 @@
+             // decodebin3 queues buffers, so camerabin cannot renegotiate the
+             // source from the viewfinder size to the still size behind it
+             // (not-negotiated). Raw video needs no decoding.
+-            if std::env::var_os("A52Q_VIDEO_30").as_deref() == Some("1".as_ref())
+-                && device_src.has_property("always-copy")
+-            {
+-                // Drain the camera independently of camerabin's startup.
+-                device_src.set_property("always-copy", true);
+-                let queue = gst::ElementFactory::make("queue")
+-                    .property("max-size-buffers", 12u32)
+-                    .property("max-size-bytes", 40_000_000u32)
+-                    .build()?;
+-                bin.add(&queue)?;
+-                gst::Element::link_many([device_src, &capsfilter, &queue, &capsfilter_post_decode])?;
+-            } else {
+-                gst::Element::link_many([device_src, &capsfilter, &capsfilter_post_decode])?;
+-            }
++            gst::Element::link_many([device_src, &capsfilter, &capsfilter_post_decode])?;
+         } else {
+             gst::Element::link_many([device_src, &capsfilter, &decodebin3])?;
+         }
+@@ -1421,17 +1444,6 @@
+             // then never intersect and pipewiresrc stalls.
+             for s in caps.make_mut().iter_mut() {
+                 s.remove_field("colorimetry");
+-                // In the A52 video profile the sensor already targets 30.
+-                // A variable 0/1 here forces a source restart when Venus
+-                // later requests a fixed rate on the live recording branch.
+-                if self.enable_hw_encoding()
+-                    && camera.display_name().as_str() == "Main Camera"
+-                    && std::env::var_os("A52Q_VIDEO_30").as_deref() == Some("1".as_ref())
+-                    && s.get::<i32>("width").ok() == Some(1920)
+-                    && s.get::<i32>("height").ok() == Some(1088)
+-                {
+-                    s.set("framerate", gst::Fraction::new(30, 1));
+-                }
+             }
+             capsfilter.set_property("caps", &caps);
+         }
+--- a/src/widgets/window.rs
++++ b/src/widgets/window.rs
+@@ -116,9 +116,6 @@
+             });
+             klass.install_action_async("win.take-video-picture", None, async |window, _, _| {
+                 let imp = window.imp();
+-                if !imp.camera.is_recording_active() {
+-                    return;
+-                }
+                 let format = imp.settings.enum_("picture-format").into();
+ 
+                 if let Err(err) = imp.camera.take_picture(format).await {
+--- /dev/null
++++ b/aperture/src/av_start.rs
+@@ -0,0 +1,151 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// State for one camerabin recording. Both inputs use pipeline clock time.
++// Only the audio queue's output thread waits. Never block the viewfinder.
++use std::sync::{Condvar, Mutex};
++use std::time::Duration;
++
++#[derive(Debug, Default)]
++pub(super) struct Start(Mutex<Tracks>, Condvar);
++
++#[derive(Debug, Default)]
++struct Tracks {
++    enabled: bool,
++    microphone: Option<u64>,
++    first_video: Option<u64>,
++    first_audio_sent: bool,
++    generation: u64,
++    failed: bool,
++}
++
++#[derive(Debug, PartialEq)]
++pub(super) enum Action {
++    Skip,
++    Begin(u64),
++    Continue,
++    Error,
++}
++
++impl Start {
++    pub(super) fn reset(&self, enabled: bool) {
++        let mut state = self.0.lock().unwrap();
++        *state = Tracks {
++            enabled,
++            generation: state.generation.wrapping_add(1),
++            ..Tracks::default()
++        };
++        self.1.notify_all();
++    }
++
++    pub(super) fn buffer(&self, audio: bool, timestamp: Option<u64>) -> Action {
++        let mut state = self.0.lock().unwrap();
++        if !state.enabled {
++            return Action::Continue;
++        }
++        if state.failed {
++            return Action::Skip;
++        }
++        let Some(pts) = timestamp else {
++            state.failed = true;
++            self.1.notify_all();
++            return Action::Error;
++        };
++        if !audio {
++            if state.first_video.is_some() {
++                return Action::Continue;
++            }
++            if state.microphone.is_none_or(|t| pts < t) {
++                return Action::Skip;
++            }
++            state.first_video = Some(pts);
++            self.1.notify_all();
++            return Action::Begin(pts);
++        }
++        if state.first_audio_sent {
++            return Action::Continue;
++        }
++        if state.microphone.is_none() {
++            state.microphone = Some(pts);
++            let id = state.generation;
++            (state, _) = self.1.wait_timeout_while(state, Duration::from_millis(800), |s| {
++                id == s.generation && s.first_video.is_none() && !s.failed
++            }).unwrap();
++            if state.generation != id || state.failed {
++                return Action::Skip;
++            }
++        }
++        let Some(origin) = state.first_video else {
++            state.failed = true;
++            return Action::Error;
++        };
++        if pts < origin {
++            return Action::Skip;
++        }
++        state.first_audio_sent = true;
++        Action::Begin(origin)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::{thread, time::Instant};
++
++    #[test]
++    fn disabled_and_missing_time() {
++        let start = Start::default();
++        assert_eq!(start.buffer(false, None), Action::Continue);
++        start.reset(true);
++        assert_eq!(start.buffer(false, None), Action::Error);
++        assert_eq!(start.buffer(true, Some(0)), Action::Skip);
++        start.reset(false);
++        assert_eq!(start.buffer(false, Some(1)), Action::Continue);
++    }
++
++    #[test]
++    fn delayed_microphone_and_second_clip() {
++        let start = Start::default();
++        for offset in [0, 1000000000] {
++            start.reset(true);
++            let video = |pts| start.buffer(false, Some(pts + offset));
++            let audio = |pts| start.buffer(true, Some(pts + offset));
++            for i in 0..7 {
++                assert_eq!(video(i*33333), Action::Skip);
++            }
++            thread::scope(|s| {
++                let first = s.spawn(|| audio(236200));
++                until_audio(&start);
++                assert_eq!(video(233331), Action::Skip);
++                assert_eq!(video(266664), Action::Begin(offset+266664));
++                assert_eq!(first.join().unwrap(), Action::Skip);
++            });
++            assert_eq!(audio(246200), Action::Skip);
++            assert_eq!(audio(256200), Action::Skip);
++            assert_eq!(audio(266200), Action::Skip);
++            assert_eq!(audio(276200), Action::Begin(offset+266664));
++            assert_eq!(audio(286200), Action::Continue);
++            assert_eq!(video(299997), Action::Continue);
++        }
++    }
++
++    fn until_audio(start: &Start) {
++        let now = Instant::now();
++        while start.0.lock().unwrap().microphone.is_none() {
++            assert!(now.elapsed() < Duration::from_millis(500));
++            thread::yield_now();
++        }
++    }
++
++    #[test]
++    fn abort_and_timeout() {
++        let start = Start::default();
++        start.reset(true);
++        thread::scope(|s| {
++            let first = s.spawn(|| start.buffer(true, Some(0)));
++            until_audio(&start);
++            start.reset(false);
++            assert_eq!(first.join().unwrap(), Action::Skip);
++        });
++        start.reset(true);
++        assert_eq!(start.buffer(true, Some(0)), Action::Error);
++    }
++}

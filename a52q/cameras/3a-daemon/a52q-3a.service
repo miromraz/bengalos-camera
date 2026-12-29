@@ -1,0 +1,25 @@
+[Unit]
+Description=a52q stock AEC/AWB daemon (original libraries in a bionic chroot)
+ConditionPathExists=/var/lib/a52q-3a/root/h/daemon.py
+Requires=a52q-3a.socket
+
+[Service]
+RootDirectory=/var/lib/a52q-3a/root
+BindReadOnlyPaths=/usr
+MountAPIVFS=yes
+ExecStart=/usr/bin/python3 -B /h/daemon.py --config /h/config.json
+Environment=A52Q_TOOLS=/h/tools CAMSS_STOCK_QCIS_LIB=/h/libcamss-stock-qcis.so
+# the exposure and white balance the last session ended with
+StateDirectory=a52q-3a-state
+# a decision has 32 ms, and must not wait for the application's own work
+Nice=-10
+# not DynamicUser: with StateDirectory and PrivatePIDs systemd 261 fails with 226/NAMESPACE
+User=a52q-3a
+ProtectSystem=strict
+PrivateTmp=yes
+# bionic32 needs TIDs <= 65535 (systemd >= 257)
+PrivatePIDs=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+TimeoutStopSec=5

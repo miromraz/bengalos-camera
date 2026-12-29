@@ -1,0 +1,361 @@
+diff --git a/aperture/src/device_provider.rs b/aperture/src/device_provider.rs
+index 6f1ee36..5d317c2 100644
+--- a/aperture/src/device_provider.rs
++++ b/aperture/src/device_provider.rs
+@@ -261,7 +261,7 @@ impl DeviceProvider {
+     ///
+     /// This function is idempotent when there are no errors.
+     pub fn start(&self) -> Result<(), crate::ProviderError> {
+-        self.start_with_default(|_| false)
++        self.start_with_default(|_| true)
+     }
+ 
+     pub(crate) fn default_camera(&self) -> Option<crate::Camera> {
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 6f9ba41..b000766 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -21,14 +21,9 @@ use crate::utils::{Size, caps as caps_utils};
+ /// quality and file size. Candidate for a preference.
+ const DEFAULT_BITRATE: u32 = 2048;
+ const PROVIDER_TIMEOUT: u64 = 2;
+-
+-#[derive(Debug)]
+-enum StateChangeState {
+-    Equal,
+-    Differ,
+-    Error,
+-    NotDone,
+-}
++/// How long to wait for the default camera when others are there, in seconds.
++/// PipeWire tells of the cameras one by one, in any order.
++const DEFAULT_CAMERA_TIMEOUT: u64 = 2;
+ 
+ mod imp {
+     use std::cell::Cell;
+@@ -59,6 +54,7 @@ mod imp {
+ 
+         pub qrcode_branch: RefCell<Option<gst::Element>>,
+         pub devices: OnceCell<crate::DeviceProvider>,
++        pub waits_for_default: Cell<bool>,
+         pub camera_src: RefCell<Option<gst::Element>>,
+         pub camerabin: OnceCell<gst::Element>,
+         /// The pipewire source and whether it is linked without decodebin3.
+@@ -166,15 +162,8 @@ mod imp {
+                 }
+             }
+ 
+-            // The current state is PAUSED if there was an error on the previous camera.
+-            if obj.is_realized()
+-                && matches!(
+-                    self.camerabin().current_state(),
+-                    gst::State::Playing | gst::State::Paused
+-                )
+-            {
+-                obj.stop_stream();
+-            }
++            // Also if it is only on its way to PLAYING.
++            obj.stop_stream();
+ 
+             if let Some(camera) = camera
+                 && let Err(err) = obj.setup_camera_element(&camera)
+@@ -383,16 +372,8 @@ mod imp {
+             devices.connect_camera_added(glib::clone!(
+                 #[weak]
+                 obj,
+-                move |_, camera| {
+-                    if matches!(
+-                        obj.state(),
+-                        ViewfinderState::NoCameras
+-                            | ViewfinderState::Loading
+-                            | ViewfinderState::Error
+-                    ) {
+-                        obj.imp().set_state(ViewfinderState::Ready);
+-                        obj.set_camera(Some(camera.clone()));
+-                    }
++                move |_, _| if obj.wants_camera() {
++                    obj.choose_first_camera();
+                 }
+             ));
+ 
+@@ -738,63 +719,22 @@ impl Viewfinder {
+ 
+     /// Starts the viewfinder.
+     pub fn start_stream(&self) {
++        // Without a camera camerabin would open one of its own choice.
++        if self.camera().is_none() {
++            return;
++        }
++
++        let (res, current, pending) = self.imp().camerabin().state(gst::ClockTime::ZERO);
++        if res.is_ok() && [current, pending].contains(&gst::State::Playing) {
++            // Already there or on its way. A second state change would abort the
++            // first, which can leave a camera that is configured but not started.
++            return;
++        }
++
+         // The camera starts with the defaults.
+         self.imp().sent_controls.take();
+         self.send_controls();
+-
+-        glib::spawn_future_local(glib::clone!(
+-            #[weak(rename_to = obj)]
+-            self,
+-            async move {
+-                obj.change_state_inner(gst::State::Playing).await;
+-            }
+-        ));
+-    }
+-
+-    // It is not needed to call this for gst::State::Null.
+-    async fn change_state_inner(&self, state: gst::State) {
+-        let (sender, receiver) = futures_channel::oneshot::channel();
+-
+-        let camerabin = self.imp().camerabin();
+-        std::thread::spawn(glib::clone!(#[weak] camerabin, move || {
+-            let timeout = gst::format::ClockTime::from_seconds(2);
+-            let (res, current_state, pending_state) = camerabin.state(Some(timeout));
+-            let new_state_is = match res {
+-                Ok(change_done) => {
+-                    if change_done == gst::StateChangeSuccess::Async {
+-                        camerabin.set_locked_state(true);
+-                        log::debug!("Camerabin could not change its state from {current_state:?} to {pending_state:?}");
+-                        StateChangeState::NotDone
+-                    } else if current_state == state {
+-                        StateChangeState::Equal
+-                    } else {
+-                        StateChangeState::Differ
+-                    }
+-                }
+-                Err(err) => {
+-                    log::error!("Previous camerabin state changed failed: {err}");
+-                    StateChangeState::Error
+-                }
+-            };
+-            sender.send(new_state_is).unwrap();
+-        }))
+-            .join()
+-            .unwrap();
+-
+-        let change_state = receiver.await.unwrap();
+-        match change_state {
+-            StateChangeState::Equal => {
+-                // Nothing to do, the new state matches the current one.
+-            }
+-            StateChangeState::NotDone => {
+-                log::debug!("Aborting camerabin state change {state:?}");
+-                camerabin.abort_state();
+-                camerabin.set_locked_state(false);
+-                self.set_camerabin_state(state);
+-            }
+-            // If the previous state change failed, we might as well try to set it now.
+-            StateChangeState::Error | StateChangeState::Differ => self.set_camerabin_state(state),
+-        }
++        self.set_camerabin_state(gst::State::Playing);
+     }
+ 
+     fn set_camerabin_state(&self, state: gst::State) {
+@@ -1131,18 +1071,45 @@ impl Viewfinder {
+         camerabin.set_property("image-profile", image_profile);
+     }
+ 
+-    fn init(&self) {
++    fn wants_camera(&self) -> bool {
++        matches!(
++            self.state(),
++            ViewfinderState::NoCameras | ViewfinderState::Loading | ViewfinderState::Error
++        )
++    }
++
++    /// Takes the default camera. If it is not there yet, others have to wait.
++    fn choose_first_camera(&self) {
+         let imp = self.imp();
+         let devices = imp.devices.get().unwrap();
+ 
+-        if let Some(camera) = devices.default_camera().or_else(|| devices.camera(0))
+-            && matches!(
+-                self.state(),
+-                ViewfinderState::NoCameras | ViewfinderState::Loading | ViewfinderState::Error
+-            )
+-        {
++        if let Some(camera) = devices.default_camera() {
+             imp.set_state(ViewfinderState::Ready);
+             self.set_camera(Some(camera));
++        } else if devices.camera(0).is_some() && !imp.waits_for_default.replace(true) {
++            glib::timeout_add_local_once(
++                std::time::Duration::from_secs(DEFAULT_CAMERA_TIMEOUT),
++                glib::clone!(
++                    #[weak(rename_to = obj)]
++                    self,
++                    move || {
++                        let imp = obj.imp();
++                        imp.waits_for_default.set(false);
++                        let camera = imp.devices.get().unwrap().camera(0);
++                        if camera.is_some() && obj.wants_camera() {
++                            log::debug!("The default camera did not come, taking the first");
++                            imp.set_state(ViewfinderState::Ready);
++                            obj.set_camera(camera);
++                        }
++                    }
++                ),
++            );
++        }
++    }
++
++    fn init(&self) {
++        if self.wants_camera() {
++            self.choose_first_camera();
+         }
+ 
+         glib::timeout_add_local_once(
+@@ -1151,7 +1118,9 @@ impl Viewfinder {
+                 #[weak(rename_to = obj)]
+                 self,
+                 move || {
+-                    if matches!(obj.state(), ViewfinderState::Loading) {
++                    if matches!(obj.state(), ViewfinderState::Loading)
++                        && !obj.imp().waits_for_default.get()
++                    {
+                         obj.imp().set_state(ViewfinderState::NoCameras);
+                     }
+                 }
+@@ -1256,18 +1225,7 @@ impl Viewfinder {
+ 
+         let size = self.stream_size(camera);
+ 
+-        // A full resolution NV12 stream (hardware ISP, a few frames per
+-        // second) is for stills only: the viewfinder stays at `best_caps`.
+-        let still_size = camera.caps().and_then(|caps| {
+-            caps.iter()
+-                .filter(|s| {
+-                    s.name() == "video/x-raw" && s.get::<&str>("format").is_ok_and(|f| f == "NV12")
+-                })
+-                .filter_map(|s| Some((s.get::<i32>("width").ok()?, s.get::<i32>("height").ok()?)))
+-                .filter(|&(_, height)| height > 1080)
+-                .max_by_key(|&(width, height)| i64::from(width) * i64::from(height))
+-                .map(|(width, height)| Size { width, height })
+-        });
++        let still_size = still_size(camera);
+ 
+         if let Some(capsfilter) = imp.capsfilter.borrow().as_ref() {
+             let mut caps = camera.best_caps();
+@@ -1362,10 +1320,8 @@ impl Viewfinder {
+             return;
+         };
+ 
+-        let restart = matches!(
+-            imp.camerabin().current_state(),
+-            gst::State::Playing | gst::State::Paused
+-        );
++        let (_, current, pending) = imp.camerabin().state(gst::ClockTime::ZERO);
++        let restart = [current, pending].contains(&gst::State::Playing);
+         if restart {
+             self.stop_stream();
+         }
+@@ -1379,12 +1335,16 @@ impl Viewfinder {
+         }
+     }
+ 
+-    /// The largest value for [`fn@Viewfinder::set_zoom`].
++    /// The largest value for [`fn@Viewfinder::set_zoom`], 1 if there is no zoom.
++    ///
++    /// GStreamer zooms on the CPU. That is too slow for a camera with full
++    /// resolution stills, which has to do it by itself.
+     pub fn max_zoom(&self) -> f64 {
+-        if self.camera().is_some() {
+-            controls::MAX_ZOOM
+-        } else {
+-            1.0
++        match self.camera() {
++            Some(camera) if can_crop(&camera) || still_size(&camera).is_none() => {
++                controls::MAX_ZOOM
++            }
++            _ => 1.0,
+         }
+     }
+ 
+@@ -1529,11 +1489,7 @@ impl Viewfinder {
+             .unwrap_or_else(|| gst::Structure::new_empty("none"));
+         let sensor = camera.sensor_area();
+ 
+-        let zoom = if sensor.is_some() && controls.has_field("ScalerCrop") {
+-            1.0
+-        } else {
+-            self.zoom()
+-        };
++        let zoom = if can_crop(&camera) { 1.0 } else { self.zoom() };
+         imp.camerabin().set_property("zoom", zoom as f32);
+ 
+         let values = imp.settings.borrow().values(&controls, sensor);
+@@ -1569,6 +1525,29 @@ impl Viewfinder {
+     }
+ }
+ 
++/// Whether the camera zooms by itself.
++fn can_crop(camera: &crate::Camera) -> bool {
++    camera.sensor_area().is_some()
++        && camera
++            .controls()
++            .is_some_and(|controls| controls.has_field("ScalerCrop"))
++}
++
++/// A full resolution NV12 stream (hardware ISP, a few frames per second) is for
++/// stills only: the viewfinder stays at `best_caps`.
++fn still_size(camera: &crate::Camera) -> Option<Size> {
++    camera.caps().and_then(|caps| {
++        caps.iter()
++            .filter(|s| {
++                s.name() == "video/x-raw" && s.get::<&str>("format").is_ok_and(|f| f == "NV12")
++            })
++            .filter_map(|s| Some((s.get::<i32>("width").ok()?, s.get::<i32>("height").ok()?)))
++            .filter(|&(_, height)| height > 1080)
++            .max_by_key(|&(width, height)| i64::from(width) * i64::from(height))
++            .map(|(width, height)| Size { width, height })
++    })
++}
++
+ /// A filter that cuts the picture before `element`.
+ fn crop_bin(crop: &gst::Element, element: &gst::Element) -> gst::Bin {
+     let bin = gst::Bin::new();
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index e409504..e911cd5 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -225,7 +225,10 @@ mod imp {
+             self.viewfinder.connect_camera_notify(glib::clone!(
+                 #[weak]
+                 obj,
+-                move |_| obj.hide_focus_ring()
++                move |_| {
++                    obj.hide_focus_ring();
++                    obj.update_cameras_button(aperture::DeviceProvider::instance());
++                }
+             ));
+             obj.setup_gestures();
+ 
+@@ -259,6 +262,11 @@ mod imp {
+                     if let Some(selected_item) = selection.selected_item() {
+                         let camera = selected_item.downcast::<aperture::Camera>().ok();
+ 
++                        // Set by us, see `update_cameras_button`.
++                        if camera == obj.imp().viewfinder.camera() {
++                            return;
++                        }
++
+                         if matches!(
+                             obj.imp().viewfinder.state(),
+                             aperture::ViewfinderState::Ready | aperture::ViewfinderState::Error
+diff --git a/src/widgets/camera_tools.rs b/src/widgets/camera_tools.rs
+index 8ec499f..37144de 100644
+--- a/src/widgets/camera_tools.rs
++++ b/src/widgets/camera_tools.rs
+@@ -516,6 +516,9 @@ impl CameraTools {
+     fn show_page(&self, name: &str) {
+         let imp = self.imp();
+ 
++        if name == "zoom" && imp.zoom.upper() <= 0.0 {
++            return;
++        }
+         imp.stack.set_visible_child_name(name);
+         imp.revealer.set_visible(true);
+         imp.revealer.set_reveal_child(true);

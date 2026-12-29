@@ -1,0 +1,75 @@
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -333,6 +333,21 @@
+ 
+-            let videoconvert_video = gst::ElementFactory::make("videoconvert")
+-                .build()
+-                .expect("Missing GStreamer Base Plug-ins");
++            let videoconvert_video = if std::env::var_os("A52Q_VIDEO_30").as_deref()
++                == Some("1".as_ref())
++            {
++                // Keep PIX full-range 601 and sRGB transfer. The hardware
++                // encoder needs specified primaries. Use the sRGB display
++                // convention downstream only, without claiming calibration.
++                gst::parse::bin_from_description(
++                    "capsfilter caps=video/x-raw,format=NV12,colorimetry=1:4:7:0 \
++                     ! videoconvert ! capsfilter caps=video/x-raw,format=NV12,colorimetry=1:4:7:1",
++                    true,
++                )
++                .expect("Missing GStreamer Base Plug-ins")
++                .upcast::<gst::Element>()
++            } else {
++                gst::ElementFactory::make("videoconvert")
++                    .build()
++                    .expect("Missing GStreamer Base Plug-ins")
++            };
+             // PipeWire variable-rate frames may arrive without duration. At
+             // EOS mp4mux has no next timestamp to subtract and the final
+@@ -1296,7 +1311,20 @@
+             // decodebin3 queues buffers, so camerabin cannot renegotiate the
+             // source from the viewfinder size to the still size behind it
+             // (not-negotiated). Raw video needs no decoding.
+-            gst::Element::link_many([device_src, &capsfilter, &capsfilter_post_decode])?;
++            if std::env::var_os("A52Q_VIDEO_30").as_deref() == Some("1".as_ref())
++                && device_src.has_property("always-copy")
++            {
++                // Drain the camera independently of camerabin's startup.
++                device_src.set_property("always-copy", true);
++                let queue = gst::ElementFactory::make("queue")
++                    .property("max-size-buffers", 12u32)
++                    .property("max-size-bytes", 40_000_000u32)
++                    .build()?;
++                bin.add(&queue)?;
++                gst::Element::link_many([device_src, &capsfilter, &queue, &capsfilter_post_decode])?;
++            } else {
++                gst::Element::link_many([device_src, &capsfilter, &capsfilter_post_decode])?;
++            }
+         } else {
+             gst::Element::link_many([device_src, &capsfilter, &decodebin3])?;
+         }
+@@ -1394,4 +1422,15 @@
+             for s in caps.make_mut().iter_mut() {
+                 s.remove_field("colorimetry");
++                // In the A52 video profile the sensor already targets 30.
++                // A variable 0/1 here forces a source restart when Venus
++                // later requests a fixed rate on the live recording branch.
++                if self.enable_hw_encoding()
++                    && camera.display_name().as_str() == "Main Camera"
++                    && std::env::var_os("A52Q_VIDEO_30").as_deref() == Some("1".as_ref())
++                    && s.get::<i32>("width").ok() == Some(1920)
++                    && s.get::<i32>("height").ok() == Some(1088)
++                {
++                    s.set("framerate", gst::Fraction::new(30, 1));
++                }
+             }
+             capsfilter.set_property("caps", &caps);
+--- a/src/widgets/window.rs
++++ b/src/widgets/window.rs
+@@ -117,4 +117,7 @@
+             klass.install_action_async("win.take-video-picture", None, async |window, _, _| {
+                 let imp = window.imp();
++                if !imp.camera.is_recording_active() {
++                    return;
++                }
+                 let format = imp.settings.enum_("picture-format").into();
+ 

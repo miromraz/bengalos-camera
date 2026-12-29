@@ -1,0 +1,16 @@
+diff --git a/src/widgets/camera_tools.rs b/src/widgets/camera_tools.rs
+index 356b0f7..9cbaaf0 100644
+--- a/src/widgets/camera_tools.rs
++++ b/src/widgets/camera_tools.rs
+@@ -420,8 +420,9 @@ impl CameraTools {
+     /// As stock, but for one thing: another lens needs another stream, so a recording
+     /// stays with its own. Macro has no zoom, the front camera has two angles.
+     fn zoom_range(&self) -> (f64, f64) {
+-        let imp = self.imp();
+-        let viewfinder = imp.viewfinder.get().unwrap();
++        let Some(viewfinder) = self.imp().viewfinder.get() else {
++            return (1.0, 1.0);
++        };
+         let lens = self.lens();
+         let has_both = [Lens::UltraWide, Lens::Main]
+             .iter()

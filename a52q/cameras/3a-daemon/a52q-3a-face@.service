@@ -1,0 +1,24 @@
+[Unit]
+Description=a52q stock face detector (original, in a bionic chroot)
+ConditionPathExists=/var/lib/a52q-3a/root/h/build/face-stock
+
+[Service]
+RootDirectory=/var/lib/a52q-3a/root
+MountAPIVFS=yes
+ExecStart=/h/build/face-stock
+Environment=LD_LIBRARY_PATH=/vendor/lib/hw:/h/build/lib:/vendor/lib/camera/components:/vendor/lib/camera:/vendor/lib:/system/lib
+Environment=LD_PRELOAD=/sysenv-system-lib/libcutils.so
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# below exposure, focus and lens shading: a late face is an older one, nothing waits for it
+Nice=0
+User=a52q-3a
+ProtectSystem=strict
+PrivateTmp=yes
+# bionic32 needs TIDs <= 65535 (systemd >= 257)
+PrivatePIDs=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+TimeoutStopSec=5

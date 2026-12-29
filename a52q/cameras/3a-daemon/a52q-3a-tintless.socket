@@ -1,0 +1,14 @@
+[Unit]
+Description=a52q stock tintless (lens shading) socket
+
+[Socket]
+ListenStream=/run/a52q-3a/tintless.sock
+# a new instance of the algorithm for every connection
+Accept=yes
+MaxConnections=4
+# the user libcamera runs as
+SocketGroup=video
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

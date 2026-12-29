@@ -1,0 +1,120 @@
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 0cdc0f5..85a768e 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -58,8 +58,9 @@ mod imp {
+         pub devices: OnceCell<crate::DeviceProvider>,
+         pub camera_src: RefCell<Option<gst::Element>>,
+         pub camerabin: OnceCell<gst::Element>,
+-        pub camera_element: OnceCell<gst::Element>,
+-        pub capsfilter: OnceCell<gst::Element>,
++        /// The pipewire source and whether it is linked without decodebin3.
++        pub camera_element: RefCell<Option<(gst::Element, bool)>>,
++        pub capsfilter: RefCell<Option<gst::Element>>,
+         pub sink_paintable: OnceCell<gst::Element>,
+         pub tee: OnceCell<crate::PipelineTee>,
+         pub bus_watch: OnceCell<gst::bus::BusWatchGuard>,
+@@ -1135,6 +1136,7 @@ impl Viewfinder {
+     fn create_camera_element(
+         &self,
+         device_src: &gst::Element,
++        raw_only: bool,
+     ) -> Result<gst::Element, glib::BoolError> {
+         use gst::prelude::*;
+ 
+@@ -1152,9 +1154,16 @@ impl Viewfinder {
+             &decodebin3,
+             &capsfilter_post_decode,
+         ])?;
+-        gst::Element::link_many([device_src, &capsfilter, &decodebin3])?;
++        if raw_only {
++            // decodebin3 queues buffers, so camerabin cannot renegotiate the
++            // source from the viewfinder size to the still size behind it
++            // (not-negotiated). Raw video needs no decoding.
++            gst::Element::link_many([device_src, &capsfilter, &capsfilter_post_decode])?;
++        } else {
++            gst::Element::link_many([device_src, &capsfilter, &decodebin3])?;
++        }
+ 
+-        self.imp().capsfilter.set(capsfilter).unwrap();
++        self.imp().capsfilter.replace(Some(capsfilter));
+ 
+         let (sender, receiver) = futures_channel::oneshot::channel::<bool>();
+         let sender = std::sync::Arc::new(std::sync::Mutex::new(Some(sender)));
+@@ -1176,6 +1185,9 @@ impl Viewfinder {
+             #[weak(rename_to = viewfinder)]
+             self,
+             async move {
++                if raw_only {
++                    return;
++                }
+                 let has_succeeded = receiver.await.unwrap_or_default();
+                 if !has_succeeded {
+                     viewfinder.imp().set_state(ViewfinderState::Error);
+@@ -1200,22 +1212,60 @@ impl Viewfinder {
+     fn setup_camera_element(&self, camera: &crate::Camera) -> Result<(), glib::BoolError> {
+         let imp = self.imp();
+ 
+-        if let Some(element) = imp.camera_element.get() {
+-            camera.reconfigure(element)?;
++        let raw_only = camera
++            .caps()
++            .is_some_and(|caps| caps.iter().all(|s| s.name() == "video/x-raw"));
++        let current = imp.camera_element.borrow().clone();
++
++        if let Some((element, _)) = current.filter(|(_, raw)| *raw == raw_only) {
++            camera.reconfigure(&element)?;
+         } else {
+             let element = camera.create_element()?;
+ 
+-            let wrapper = self.create_camera_element(&element)?;
++            let wrapper = self.create_camera_element(&element, raw_only)?;
+             imp.camerabin().set_property("camera-source", &wrapper);
+ 
+-            imp.camera_element.set(element).unwrap();
++            imp.camera_element.replace(Some((element, raw_only)));
+         }
+ 
+-        if let Some(capsfilter) = imp.capsfilter.get() {
+-            let caps = camera.best_caps();
++        if let Some(capsfilter) = imp.capsfilter.borrow().as_ref() {
++            let mut caps = camera.best_caps();
++            // The device caps carry one colorimetry, but a libcamera node can
++            // report another after a reconfigure (still and back). The caps
++            // then never intersect and pipewiresrc stalls.
++            for s in caps.make_mut().iter_mut() {
++                s.remove_field("colorimetry");
++            }
+             capsfilter.set_property("caps", &caps);
+         }
+ 
++        // A full resolution NV12 stream (hardware ISP, a few frames per
++        // second) is for stills only: the viewfinder stays at `best_caps`.
++        let still_caps = camera.caps().and_then(|caps| {
++            caps.iter()
++                .filter(|s| {
++                    s.name() == "video/x-raw"
++                        && s.get::<&str>("format").is_ok_and(|f| f == "NV12")
++                })
++                .filter_map(|s| {
++                    Some((
++                        s.get::<i32>("width").ok()?,
++                        s.get::<i32>("height").ok()?,
++                    ))
++                })
++                .filter(|&(_, height)| height > 1080)
++                .max_by_key(|&(width, height)| i64::from(width) * i64::from(height))
++                .map(|(width, height)| {
++                    gst::Caps::builder("video/x-raw")
++                        .field("format", "NV12")
++                        .field("width", width)
++                        .field("height", height)
++                        .build()
++                })
++        });
++        imp.camerabin()
++            .set_property("image-capture-caps", still_caps.as_ref());
++
+         let is_front_camera = !matches!(camera.location(), crate::CameraLocation::Back);
+         imp.is_front_camera.set(is_front_camera);
+ 

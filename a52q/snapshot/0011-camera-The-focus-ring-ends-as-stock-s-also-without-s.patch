@@ -1,0 +1,72 @@
+diff --git a/data/resources/style.css b/data/resources/style.css
+index 8a64a77..c06a091 100644
+--- a/data/resources/style.css
++++ b/data/resources/style.css
+@@ -123,11 +123,6 @@ cameratools .lens:checked {
+   animation: focus-ring 250ms ease-out, focus-search 600ms ease-in-out 250ms infinite alternate;
+ }
+ 
+-.focus-ring.failed {
+-  border-color: @warning_color;
+-  color: @warning_color;
+-}
+-
+ @keyframes focus-search {
+   to { transform: scale(0.88); opacity: 0.6; }
+ }
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index cd005b5..4790b04 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -631,7 +631,8 @@ impl Camera {
+         true
+     }
+ 
+-    /// Shows what the camera tells of the focus on the tapped point.
++    /// Shows whether the camera still searches the focus on the tapped point. As stock,
++    /// the end looks the same with and without success.
+     fn update_focus_ring(&self) {
+         use aperture::FocusState::{Failed, Focused, Scanning};
+ 
+@@ -643,25 +644,15 @@ impl Camera {
+             return;
+         }
+ 
+-        for (class, is_set) in [
+-            ("searching", state == Scanning),
+-            ("failed", state == Failed),
+-        ] {
+-            if is_set {
+-                imp.focus_ring.add_css_class(class);
+-            } else {
+-                imp.focus_ring.remove_css_class(class);
+-            }
+-        }
++        let timeout = if state == Scanning {
++            imp.focus_ring.add_css_class("searching");
++            SEARCH_TIMEOUT
++        } else {
++            imp.focus_ring.remove_css_class("searching");
++            RESULT_TIMEOUT
++        };
+         if !imp.focus_locks.get() {
+-            self.end_focus_later(
+-                if state == Scanning {
+-                    SEARCH_TIMEOUT
+-                } else {
+-                    RESULT_TIMEOUT
+-                },
+-                false,
+-            );
++            self.end_focus_later(timeout, false);
+         }
+     }
+ 
+@@ -715,7 +706,6 @@ impl Camera {
+         }
+         imp.focus_ring.set_visible(false);
+         imp.focus_ring.remove_css_class("searching");
+-        imp.focus_ring.remove_css_class("failed");
+         imp.focus_lock.set_visible(false);
+     }
+ 

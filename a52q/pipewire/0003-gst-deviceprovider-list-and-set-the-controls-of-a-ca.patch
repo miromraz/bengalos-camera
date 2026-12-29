@@ -1,0 +1,350 @@
+diff --git a/src/gst/gstpipewiredeviceprovider.c b/src/gst/gstpipewiredeviceprovider.c
+index f74ca98..8cfaf93 100644
+--- a/src/gst/gstpipewiredeviceprovider.c
++++ b/src/gst/gstpipewiredeviceprovider.c
+@@ -6,6 +6,10 @@
+ 
+ #include <string.h>
+ 
++#include <spa/param/props.h>
++#include <spa/pod/builder.h>
++#include <spa/pod/iter.h>
++#include <spa/pod/parser.h>
+ #include <spa/utils/json.h>
+ #include <spa/utils/result.h>
+ #include <spa/utils/string.h>
+@@ -27,8 +31,20 @@ enum
+   PROP_ID = 1,
+   PROP_SERIAL,
+   PROP_FD_DEVICE,
++  PROP_CONTROLS,
+ };
+ 
++enum
++{
++  SIGNAL_SET_CONTROLS,
++  LAST_SIGNAL,
++};
++
++static guint device_signals[LAST_SIGNAL];
++
++static gboolean gst_pipewire_device_set_controls (GstPipeWireDevice * device,
++    const GstStructure * values);
++
+ static GstElement *
+ gst_pipewire_device_create_element (GstDevice * device, const gchar * name)
+ {
+@@ -89,6 +105,9 @@ gst_pipewire_device_get_property (GObject * object, guint prop_id,
+     case PROP_FD_DEVICE:
+       g_value_set_int (value, device->fd);
+       break;
++    case PROP_CONTROLS:
++      g_value_set_boxed (value, device->controls);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -122,6 +141,10 @@ gst_pipewire_device_set_property (GObject * object, guint prop_id,
+ static void
+ gst_pipewire_device_finalize (GObject * object)
+ {
++  GstPipeWireDevice *device = GST_PIPEWIRE_DEVICE_CAST (object);
++
++  g_weak_ref_clear (&device->provider);
++  g_clear_pointer (&device->controls, gst_structure_free);
+   G_OBJECT_CLASS (gst_pipewire_device_parent_class)->finalize (object);
+ }
+ 
+@@ -152,11 +175,38 @@ gst_pipewire_device_class_init (GstPipeWireDeviceClass * klass)
+       PROP_FD_DEVICE,
+       g_param_spec_int ("fd", "Fd", "The fd to connect with", -1, G_MAXINT, -1,
+           G_PARAM_STATIC_STRINGS | G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY));
++
++  /**
++   * GstPipeWireDevice:controls:
++   *
++   * The properties of the node that can be set, for example of a camera: a
++   * field per property, of the name the node describes it with, that holds a
++   * structure with its "id", "default", "min" and "max", and "array" if it takes
++   * an array of such values.
++   */
++  g_object_class_install_property (object_class, PROP_CONTROLS,
++      g_param_spec_boxed ("controls", "Controls",
++          "The properties of the node that can be set", GST_TYPE_STRUCTURE,
++          G_PARAM_STATIC_STRINGS | G_PARAM_READABLE));
++
++  /**
++   * GstPipeWireDevice::set-controls:
++   * @values: a structure with a value for each control to set, by name
++   *
++   * Returns: %FALSE if the node is gone or does not have one of the controls,
++   *   in which case none is set
++   */
++  device_signals[SIGNAL_SET_CONTROLS] =
++      g_signal_new_class_handler ("set-controls", G_TYPE_FROM_CLASS (klass),
++          G_SIGNAL_RUN_LAST | G_SIGNAL_ACTION,
++          G_CALLBACK (gst_pipewire_device_set_controls), NULL, NULL, NULL,
++          G_TYPE_BOOLEAN, 1, GST_TYPE_STRUCTURE | G_SIGNAL_TYPE_STATIC_SCOPE);
+ }
+ 
+ static void
+ gst_pipewire_device_init (GstPipeWireDevice * device)
+ {
++  g_weak_ref_init (&device->provider, NULL);
+ }
+ 
+ G_DEFINE_TYPE (GstPipeWireDeviceProvider, gst_pipewire_device_provider,
+@@ -180,6 +230,7 @@ struct node_data {
+   struct spa_hook node_listener;
+   struct pw_node_info *info;
+   GstCaps *caps;
++  GstStructure *controls;
+   GstDevice *dev;
+   struct spa_list ports;
+ };
+@@ -204,11 +255,164 @@ static struct node_data *find_node_data(struct spa_list *nodes, uint32_t id)
+   return NULL;
+ }
+ 
++/* The controls GstStructure of a PropInfo param, see GstPipeWireDevice:controls */
++static void
++add_control (GstStructure * controls, const struct spa_pod * param)
++{
++  const char *name = NULL;
++  const struct spa_pod *type = NULL, *value;
++  uint32_t id = SPA_ID_INVALID, container = SPA_ID_INVALID, n_vals, choice;
++  GstStructure *control;
++
++  if (spa_pod_parse_object (param,
++          SPA_TYPE_OBJECT_PropInfo, NULL,
++          SPA_PROP_INFO_id, SPA_POD_Id (&id),
++          SPA_PROP_INFO_name, SPA_POD_OPT_String (&name),
++          SPA_PROP_INFO_description, SPA_POD_OPT_String (&name),
++          SPA_PROP_INFO_type, SPA_POD_OPT_PodChoice (&type),
++          SPA_PROP_INFO_container, SPA_POD_OPT_Id (&container)) < 0 || !name || !type)
++    return;
++
++  value = spa_pod_get_values (type, &n_vals, &choice);
++  if (n_vals == 0 || !g_ascii_isalpha (name[0]) ||
++      strspn (name, G_CSET_A_2_Z G_CSET_a_2_z G_CSET_DIGITS "-_") != strlen (name))
++    return;
++
++  control = gst_structure_new ("control", "id", G_TYPE_UINT, id, NULL);
++
++  switch (SPA_POD_TYPE (value)) {
++    case SPA_TYPE_Bool:
++      gst_structure_set (control, "default", G_TYPE_BOOLEAN,
++          !!SPA_POD_VALUE (struct spa_pod_bool, value), NULL);
++      break;
++    case SPA_TYPE_Int: {
++      const int32_t *v = SPA_POD_BODY_CONST (value);
++
++      gst_structure_set (control, "default", G_TYPE_INT, v[0], NULL);
++      if (n_vals > 1)
++        gst_structure_set (control, "min", G_TYPE_INT, v[1], "max", G_TYPE_INT,
++            v[n_vals > 2 && choice != SPA_CHOICE_Enum ? 2 : n_vals - 1], NULL);
++      break;
++    }
++    case SPA_TYPE_Float: {
++      const float *v = SPA_POD_BODY_CONST (value);
++
++      gst_structure_set (control, "default", G_TYPE_FLOAT, v[0], NULL);
++      if (n_vals > 1)
++        gst_structure_set (control, "min", G_TYPE_FLOAT, v[1], "max", G_TYPE_FLOAT,
++            v[n_vals > 2 && choice != SPA_CHOICE_Enum ? 2 : n_vals - 1], NULL);
++      break;
++    }
++    default:
++      gst_structure_free (control);
++      return;
++  }
++  if (container == SPA_TYPE_Array)
++    gst_structure_set (control, "array", G_TYPE_BOOLEAN, TRUE, NULL);
++
++  gst_structure_set (controls, name, GST_TYPE_STRUCTURE, control, NULL);
++  gst_structure_free (control);
++}
++
++/* A number of any type, FALSE for anything else */
++static gboolean
++get_number (const GValue * value, gdouble * number)
++{
++  GValue v = G_VALUE_INIT;
++
++  g_value_init (&v, G_TYPE_DOUBLE);
++  if (!(G_VALUE_HOLDS_INT (value) || G_VALUE_HOLDS_FLOAT (value) ||
++          G_VALUE_HOLDS_DOUBLE (value)) || !g_value_transform (value, &v))
++    return FALSE;
++  *number = g_value_get_double (&v);
++  return TRUE;
++}
++
++static gboolean
++add_value (struct spa_pod_builder * b, const GValue * value, GType type)
++{
++  gdouble number;
++
++  if (type == G_TYPE_BOOLEAN && G_VALUE_HOLDS_BOOLEAN (value))
++    spa_pod_builder_bool (b, g_value_get_boolean (value));
++  else if (type == G_TYPE_INT && get_number (value, &number))
++    spa_pod_builder_int (b, (int32_t) CLAMP (number, G_MININT32, G_MAXINT32));
++  else if (type == G_TYPE_FLOAT && get_number (value, &number))
++    spa_pod_builder_float (b, (float) number);
++  else
++    return FALSE;
++  return TRUE;
++}
++
++
++static gboolean
++gst_pipewire_device_set_controls (GstPipeWireDevice * device,
++    const GstStructure * values)
++{
++  g_autoptr (GstPipeWireDeviceProvider) self = g_weak_ref_get (&device->provider);
++  uint8_t buffer[4096];
++  struct spa_pod_builder b = SPA_POD_BUILDER_INIT (buffer, sizeof (buffer));
++  struct spa_pod_frame f[2];
++  struct spa_pod *param;
++  struct node_data *nd;
++  gboolean ret = FALSE;
++  gint i;
++  guint j;
++
++  if (!self || !self->core || !device->controls || !values)
++    return FALSE;
++
++  spa_pod_builder_push_object (&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
++  for (i = 0; i < gst_structure_n_fields (values); i++) {
++    const gchar *name = gst_structure_nth_field_name (values, i);
++    const GValue *value = gst_structure_get_value (values, name);
++    const GValue *field = gst_structure_get_value (device->controls, name);
++    const GstStructure *control = field ? gst_value_get_structure (field) : NULL;
++    GType type;
++    guint id;
++
++    if (!control || !gst_structure_get_uint (control, "id", &id)) {
++      GST_WARNING_OBJECT (device, "no control %s", name);
++      return FALSE;
++    }
++    type = gst_structure_get_field_type (control, "default");
++    spa_pod_builder_prop (&b, id, 0);
++
++    if (gst_structure_has_field (control, "array")) {
++      if (!GST_VALUE_HOLDS_ARRAY (value))
++        goto wrong_type;
++      spa_pod_builder_push_array (&b, &f[1]);
++      for (j = 0; j < gst_value_array_get_size (value); j++)
++        if (!add_value (&b, gst_value_array_get_value (value, j), type))
++          goto wrong_type;
++      spa_pod_builder_pop (&b, &f[1]);
++    } else if (!add_value (&b, value, type)) {
++      goto wrong_type;
++    }
++    continue;
++
++  wrong_type:
++    GST_WARNING_OBJECT (device, "wrong type for control %s", name);
++    return FALSE;
++  }
++  param = spa_pod_builder_pop (&b, &f[0]);
++  if (!param)
++    return FALSE;
++
++  pw_thread_loop_lock (self->core->loop);
++  if ((nd = find_node_data (&self->nodes, device->id)) && nd->serial == device->serial)
++    ret = pw_node_set_param (nd->proxy, SPA_PARAM_Props, 0, param) >= 0;
++  pw_thread_loop_unlock (self->core->loop);
++
++  return ret;
++}
++
+ static GstPipeWireDevice *
+ gst_pipewire_device_new (int fd, uint32_t id, uint64_t serial,
+     GstPipeWireDeviceType type, const gchar * element, int priority,
+     const gchar * klass, const gchar * display_name, const GstCaps * caps,
+-    const GstStructure * props)
++    const GstStructure * props, GstPipeWireDeviceProvider * provider,
++    const GstStructure * controls)
+ {
+   GstPipeWireDevice *gstdev;
+ 
+@@ -222,6 +426,9 @@ gst_pipewire_device_new (int fd, uint32_t id, uint64_t serial,
+   gstdev->type = type;
+   gstdev->element = element;
+   gstdev->priority = priority;
++  g_weak_ref_set (&gstdev->provider, provider);
++  if (controls && gst_structure_n_fields (controls))
++    gstdev->controls = gst_structure_copy (controls);
+ 
+   return gstdev;
+ }
+@@ -278,7 +485,7 @@ new_node (GstPipeWireDeviceProvider *self, struct node_data *data)
+     name = "unknown";
+ 
+   gstdev = gst_pipewire_device_new (self->fd, data->id, data->serial, type,
+-      element, priority, klass, name, data->caps, props);
++      element, priority, klass, name, data->caps, props, self, data->controls);
+   if (props)
+     gst_structure_free (props);
+ 
+@@ -441,6 +648,15 @@ static void node_event_info(void *data, const struct pw_node_info *info)
+         pw_node_enum_params(node_data->proxy, 0, id, 0, UINT32_MAX, NULL);
+         resync(node_data->self);
+       }
++      /* Audio nodes have volumes, which pipewiresink and pipewiresrc set. */
++      if (id == SPA_PARAM_PropInfo &&
++          info->params[i].flags & SPA_PARAM_INFO_READ &&
++          node_data->controls == NULL && info->props &&
++          spa_streq(spa_dict_lookup(info->props, PW_KEY_MEDIA_CLASS), "Video/Source")) {
++        node_data->controls = gst_structure_new_empty ("controls");
++        pw_node_enum_params(node_data->proxy, 0, id, 0, UINT32_MAX, NULL);
++        resync(node_data->self);
++      }
+     }
+   }
+ }
+@@ -451,6 +667,12 @@ static void node_event_param(void *data, int seq, uint32_t id,
+   struct node_data *node_data = data;
+   GstCaps *c1;
+ 
++  if (id == SPA_PARAM_PropInfo) {
++    if (node_data->controls && param)
++      add_control (node_data->controls, param);
++    return;
++  }
++
+   c1 = gst_caps_from_format (param);
+   if (c1 && node_data->caps)
+       gst_caps_append (node_data->caps, c1);
+@@ -490,6 +712,7 @@ destroy_node (void *data)
+   }
+   if (nd->caps)
+     gst_caps_unref(nd->caps);
++  g_clear_pointer (&nd->controls, gst_structure_free);
+   if (nd->info)
+     pw_node_info_free(nd->info);
+ 
+@@ -593,7 +816,8 @@ sync_default_devices (GstPipeWireDeviceProvider * self)
+       gst_structure_set (props, "is-default", G_TYPE_BOOLEAN, is_default, NULL);
+       updated_device =
+           gst_pipewire_device_new (self->fd, dev->id, dev->serial, dev->type,
+-          dev->element, dev->priority, klass, display_name, caps, props);
++          dev->element, dev->priority, klass, display_name, caps, props, self,
++          dev->controls);
+ 
+       gst_device_provider_device_changed (GST_DEVICE_PROVIDER_CAST (self),
+           GST_DEVICE_CAST (updated_device), GST_DEVICE_CAST (dev));
+diff --git a/src/gst/gstpipewiredeviceprovider.h b/src/gst/gstpipewiredeviceprovider.h
+index c74ada0..f23d7c7 100644
+--- a/src/gst/gstpipewiredeviceprovider.h
++++ b/src/gst/gstpipewiredeviceprovider.h
+@@ -34,6 +34,9 @@ struct _GstPipeWireDevice {
+   int                 fd;
+   const gchar        *element;
+   int                 priority;
++  /* The provider, whose connection the controls go through */
++  GWeakRef            provider;
++  GstStructure       *controls;
+ };
+ 
+ #define GST_TYPE_PIPEWIRE_DEVICE_PROVIDER (gst_pipewire_device_provider_get_type())

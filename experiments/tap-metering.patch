@@ -1,0 +1,205 @@
+diff --git a/sunfish/camera-demo/camera.py b/sunfish/camera-demo/camera.py
+--- a/sunfish/camera-demo/camera.py
++++ b/sunfish/camera-demo/camera.py
+@@ -1418,6 +1418,7 @@ class CameraView:
+         self.stopping = False
+         self.ev_thirds = 0
+         self.focus = None
++        self.meter = None  # active-array square, independent of the lens
+         self.held = None  # exposure time, gain, brightness and camera of the padlock
+         self.fixed = None  # dioptres: where the lens stays, for a place too dark to focus on
+ 
+@@ -1463,6 +1464,10 @@ class CameraView:
+         self.set_sensor("exposure-time", str(round(light / gain)))
+         self.set_sensor("analogue-gain", f"{gain:.3f}")
+ 
++    def set_meter(self, square):
++        self.meter = square
++        self.set_sensor("tap-metering", "<%d,%d,%d,%d>" % (square or (0, 0, 0, 0)))
++
+     def set_focus(self, point, video):
+         if self.pipeline is not None and not self.stopping:
+             sensor = self.pipeline.get_by_name("sensor")
+@@ -1977,6 +1982,8 @@ class CameraView:
+                 still.connect("new-sample", self._still, pipeline.get_by_name("stillvalve"))
+             if self.shadows:
+                 self.set_shadows(self.shadows)
++            if self.meter is not None and output is None:
++                self.set_meter(self.meter)
+             if self.focus is not None:
+                 self.set_focus(self.focus, output is not None)
+             if self.fixed is not None:
+@@ -2197,8 +2204,8 @@ class CameraView:
+         return GLib.SOURCE_REMOVE
+ 
+ 
+-def focus_point(x, y, width, height, image_width, image_height, video=False, zoom=1.0):
+-    """Undo CONTAIN and clockwise rotation, returning rear active-array pixels."""
++def focus_point(x, y, width, height, image_width, image_height, video=False, zoom=1.0, front=False):
++    """Undo CONTAIN, portrait mirroring, rotation and the centred zoom."""
+     if min(width, height, image_width, image_height) <= 0:
+         return None
+     scale = min(width / image_width, height / image_height)
+@@ -2207,8 +2214,30 @@ def focus_point(x, y, width, height, image_width, image_height, video=False, zoo
+     if not (0 <= u <= 1 and 0 <= v <= 1):
+         return None
+     u, v = 0.5 + (u - 0.5) / zoom, 0.5 + (v - 0.5) / zoom  # centred crop
+-    top, rows = (376, 2272) if video else (0, 3024)
+-    return min(4031, int(v * 4032)), top + min(rows - 1, int((1 - u) * rows))
++    left, top, cols, rows = FACE_CROPS[front, video]
++    return (left + min(cols - 1, int(v * cols)),
++            top + min(rows - 1, int((u if front else 1 - u) * rows)))
++
++
++def meter_window(point, zoom, front):
++    """Stock A3 uses 12.25% of the zoomed short side, inside the visible crop.
++    Keep the lens driver's separate AF margins out of the AE calculation."""
++    left, top, cols, rows = FACE_CROPS[front, False]
++    half = round(.06125 * min(cols, rows) / zoom)
++
++    def start(at, origin, length):
++        inset = math.ceil((length - length / zoom) / 2)
++        return max(origin + inset, min(at - half, origin + length - inset - 2 * half))
++
++    return start(point[0], left, cols), start(point[1], top, rows), 2 * half, 2 * half
++
++
++def same_tap(before, point, canvas, image, zoom, front, video):
++    """Compare in the current view, even after turning or zooming."""
++    scale = min(canvas[2] / image[0], canvas[3] / image[1]) * zoom
++    _, _, cols, rows = FACE_CROPS[front, video]
++    return math.hypot((before[0] - point[0]) * image[1] / cols,
++                      (before[1] - point[1]) * image[0] / rows) * scale <= 28
+ 
+ 
+ def focus_ratio():
+@@ -2892,6 +2921,7 @@ class CameraWindow(Gtk.ApplicationWindow):
+         self.frozen = False   # the picture is the last frame of a closed camera
+         self.swiped = False
+         self.tap_timer = self.focus_timer = self.awake = 0
++        self.tap_generation = 0
+         self.tapped, self.slid = None, False
+         self.press = None
+         self.finger = self.lifted = 0  # monotonic ns of the last touch of the shutter
+@@ -3502,6 +3532,8 @@ class CameraWindow(Gtk.ApplicationWindow):
+         return GLib.SOURCE_REMOVE
+ 
+     def _park(self):
++        if self.view.meter is not None and not self.saving:
++            self._reset_tap()
+         self.video_again = False
+         # The window may return before the asynchronous stop. A cancelled
+         # recording must never restart silently or with a narrower crop.
+@@ -3797,6 +3829,8 @@ class CameraWindow(Gtk.ApplicationWindow):
+ 
+     def _format_changed(self, *_args):
+         key = self._format_key()
++        if self.view.meter is not None and (key in VIDEO_STRIPS or self.strip != "camera"):
++            self._reset_tap()
+         if key in ("silent", "mic"):
+             self.strip, self.video_format = "video", key
+         elif key is not None:
+@@ -4187,6 +4221,10 @@ class CameraWindow(Gtk.ApplicationWindow):
+         self.exposure.set_value(0)
+         self.tapped, self.slid = None, False
+         self._end_hold()
++        if self.view.meter is not None:
++            self.tap_generation += 1
++            self.view.set_meter(None)
++            self._forget_3a()
+         self._release_focus()
+ 
+     def _end_hold(self):
+@@ -4316,14 +4354,14 @@ class CameraWindow(Gtk.ApplicationWindow):
+                 self.texture is None or self.pending_front is not None or self.sweep or
+                 self.pinch is not None):
+             return
+-        point = focus_point(*self._canvas(x, y), *upright_size(self.texture), self._framed(),
+-                            self.zoom)
++        canvas, image = self._canvas(x, y), upright_size(self.texture)
++        point = focus_point(*canvas, *image, self._framed(), self.zoom, self.front)
+         if point is None:
+             return
+         diag.event("tap", presses=presses, x=round(x), y=round(y), sensor=point,
+                    picture=(self.picture.get_width(), self.picture.get_height()))
+-        again = (presses == 1 and self.view.focus is not None and self.tapped is not None
+-                 and math.dist(self.tapped, (x, y)) <= 28)
++        again = (presses == 1 and self.tapped is not None
++                 and same_tap(self.tapped, point, canvas, image, self.zoom, self.front, self._framed()))
+         self._reset_tap()  # each tap starts from automatic
+         if again:
+             return  # a second one inside the ring only ends the first
+@@ -4333,11 +4371,16 @@ class CameraWindow(Gtk.ApplicationWindow):
+                 self._zoom_to(2 if abs(self.zoom - start) < .01 else start)
+             return
+         self.lens_choice.set_selected(0)
+-        self.tapped = x, y
++        self.tapped = point
+         self.tap_box.set_visible(True)
+         self._tap_used()
+         self._hold_focus()
+         self._sync()
++        mode = self._selected_mode()
++        if mode in STILLS and self.video_path is None:
++            self._forget_3a()
++            self.tap_generation += 1
++            self.view.set_meter(meter_window(point, self.zoom, self.front))
+         if self.front:
+             return
+         self.view.set_focus((*point, focus_ratio()), self.video_path is not None)
+@@ -4596,7 +4639,8 @@ class CameraWindow(Gtk.ApplicationWindow):
+ 
+     def _switch_camera(self):
+         self.front, self.pending_front = self.pending_front, None
+-        self.view.focus = None
++        self.view.focus = self.view.meter = None
++        self._forget_3a()
+         strip = self.strip
+         self.formats[not self.front] = photo = self.photo_format
+         self.more_open, self.hint_reason = False, ""
+@@ -5286,7 +5330,8 @@ class CameraWindow(Gtk.ApplicationWindow):
+         always."""
+         # Two captures can share a viewfinder generation. An older failure
+         # must not take another picture under the newer press number.
+-        if job["press"] != self.presses:
++        # Returning to the same point after another tap is a new selection too.
++        if job["press"] != self.presses or job.get("tap_generation", 0) != self.tap_generation:
+             return False
+         self.ring_failures += "flash" not in job  # that may be the light alone
+         if "lit" in job:
+@@ -5380,7 +5425,7 @@ class CameraWindow(Gtk.ApplicationWindow):
+     def _choices(self):
+         """With any of these changed the photo before says nothing about the next one."""
+         return (self._selected_mode(), self.front, self.zoom, self.view.ev_thirds, self.view.focus,
+-                self.orientation)
++                self.view.meter, self.orientation)
+ 
+     def _forget_3a(self):
+         self.held_3a = {}
+@@ -5450,6 +5495,7 @@ class CameraWindow(Gtk.ApplicationWindow):
+         if self.guides is not None and (picture := self._thumbnail()):
+             self.gallery_image.set_from_paintable(picture)  # until the file is there
+         return {"mode": mode, "raw": mode == "raw", "night": mode == "night", "press": self.presses,
++                "meter": self.view.meter, "tap_generation": self.tap_generation,
+                 "turn": self.framed[1], "front": self.front, "flash_choice": self.flash_at_press,
+                 "frames": frames, "shutter": shutter, "zoom": self.framed[0],
+                 "blur": self.blur.get_value() if mode == "portrait" else None}
+@@ -5494,6 +5540,8 @@ class CameraWindow(Gtk.ApplicationWindow):
+         found, middle = self.capture.compute_point(self, Graphene.Point().init(
+             self.capture.get_width() / 2, self.capture.get_height() / 2))
+         way = middle.y - self.get_height() / 2 if found else 0
++        if self.view.meter is not None:
++            self._reset_tap()
+         self.quick = {"mode": self.video_format if self.video_format in self.mode_keys else "silent",
+                       "zoom": self.zoom, "held": True, "x": x, "way": max(80, way)}
+         self._capture(None, elapsed=True)
+@@ -6001,6 +6049,9 @@ class CameraWindow(Gtk.ApplicationWindow):
+         if self.view.focus is not None and not self.front:
+             x, y, side, _ = focus_window(self.view.focus, full=True)
+             args.extend(["--focus-window", str(x), str(y), str(side)])
++        if job.get("meter") is not None and not job.get("ring") and "--meter-window" in self.shot_flags:
++            x, y, side, _ = job["meter"]
++            args.extend(["--meter-window", str(x), str(y), str(side)])
+         if self.view.ev_thirds:
+             args.extend(["--ev-thirds", str(self.view.ev_thirds)])
+         if self.guides is None:

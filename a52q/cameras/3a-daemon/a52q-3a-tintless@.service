@@ -1,0 +1,23 @@
+[Unit]
+Description=a52q stock tintless library (original, in a bionic chroot)
+ConditionPathExists=/var/lib/a52q-3a/root/h/build/probe-tintless
+
+[Service]
+RootDirectory=/var/lib/a52q-3a/root
+MountAPIVFS=yes
+ExecStart=/h/build/probe-tintless
+Environment=LD_LIBRARY_PATH=/vendor/lib:/system/lib
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# as the AF: below the exposure daemon
+Nice=-5
+User=a52q-3a
+ProtectSystem=strict
+PrivateTmp=yes
+# bionic32 needs TIDs <= 65535 (systemd >= 257)
+PrivatePIDs=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+TimeoutStopSec=5

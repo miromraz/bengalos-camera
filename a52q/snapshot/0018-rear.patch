@@ -1,0 +1,17 @@
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -1440,7 +1440,11 @@
+             && matches!(self.video_format(), VideoFormat::H264Mp4)
+             && imp.video_mode.get() && imp.ratio.get() == Some((16, 9))
+-            && (camera.display_name().as_str() == "Main Camera"
+-                || (camera.display_name().as_str() == "Built-in Front Camera"
+-                    && can_crop(camera)))
++            && match camera.display_name().as_str() {
++                "Main Camera" => true,
++                "Built-in Front Camera" | "Ultra-Wide Camera" | "Macro Camera" => {
++                    can_crop(camera)
++                }
++                _ => false,
++            }
+             && size.as_ref().is_some_and(|s| (s.width, s.height) == (1920, 1088))
+             && gst::Registry::get().lookup_feature("v4l2h264enc").is_some();

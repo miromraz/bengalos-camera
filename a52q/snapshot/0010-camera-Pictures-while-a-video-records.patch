@@ -1,0 +1,317 @@
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 264111a..85cc784 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -76,6 +76,8 @@ mod imp {
+         pub settings: RefCell<Settings>,
+         /// The controls the camera has got since its stream started
+         pub sent_controls: RefCell<Option<gst::Structure>>,
++        /// Saves a frame of the video as a picture
++        pub video_frame: RefCell<Option<(gst::Pipeline, gst::bus::BusWatchGuard)>>,
+         /// Where the picture shows faces, from 0 to 1
+         pub faces: RefCell<Vec<Area>>,
+         /// The handlers of what the camera tells about the picture
+@@ -589,10 +591,12 @@ impl Viewfinder {
+     ///
+     /// The recording will be saved to `location`. This method throws an error
+     /// if:
+-    ///  - we are already recording or taking a picture
++    ///  - we are already taking a picture, or a recording is being stopped
+     ///  - the [`fn@Viewfinder::state`] of the camera is not
+     ///    [`ViewfinderState::Ready`][crate::ViewfinderState::Ready].
+     ///
++    /// While a video records it is a frame of the video.
++    ///
+     /// This operation may take a while. The resolution might be changed
+     /// temporarily, autofocusing might take place, etc. Basically
+     /// everything you'd expect to happen when you click the photo button in
+@@ -611,8 +615,8 @@ impl Viewfinder {
+             return Err(crate::CaptureError::SnapshotInProgress);
+         }
+ 
+-        if imp.is_recording_video.borrow().is_some() {
+-            return Err(crate::CaptureError::RecordingInProgress);
++        if imp.is_stopping_recording.get() {
++            return Err(crate::CaptureError::StopRecordingInProgress);
+         }
+ 
+         // Set after we cannot fail anymore.
+@@ -620,6 +624,11 @@ impl Viewfinder {
+ 
+         self.set_tags();
+ 
++        if imp.is_recording_video.borrow().is_some() {
++            self.save_video_frame(location.as_ref());
++            return Ok(());
++        }
++
+         let camerabin = imp.camerabin();
+         camerabin.set_property_from_str("mode", "mode-image");
+         camerabin.set_property("location", location.as_ref().display().to_string());
+@@ -628,6 +637,95 @@ impl Viewfinder {
+         Ok(())
+     }
+ 
++    /// Saves the next frame of the video that is being recorded as a picture.
++    ///
++    // ponytail: in the size of the video. A camera with a still stream beside the
++    // video's could give more; camerabin and pipewiresrc have one stream.
++    fn save_video_frame(&self, location: &Path) {
++        let imp = self.imp();
++        let camerabin = imp.camerabin();
++
++        let pipeline = gst::parse::launch(
++            "appsrc name=src format=time ! videoconvert ! jpegenc quality=95 idct-method=float \
++             ! jifmux name=mux ! filesink name=sink sync=false",
++        )
++        .expect("Missing GStreamer Good Plug-ins")
++        .downcast::<gst::Pipeline>()
++        .unwrap();
++        let src = pipeline.by_name("src").unwrap();
++        let sink = pipeline.by_name("sink").unwrap();
++        sink.set_property("location", location.display().to_string());
++
++        let mux = pipeline.by_name("mux").unwrap();
++        let tags = mux.dynamic_cast_ref::<gst::TagSetter>().unwrap();
++        if let Some(list) = camerabin
++            .dynamic_cast_ref::<gst::TagSetter>()
++            .and_then(|setter| setter.tag_list())
++        {
++            tags.merge_tags(&list, gst::TagMergeMode::Replace);
++        }
++        let orientation = self.image_orientation();
++        if !orientation.is_empty() {
++            tags.add_tag::<gst::tags::ImageOrientation>(
++                &orientation.as_str(),
++                gst::TagMergeMode::Replace,
++            );
++        }
++
++        let path = location.to_owned();
++        let watch = pipeline.bus().unwrap().add_watch_local(glib::clone!(
++            #[weak(rename_to = obj)]
++            self,
++            #[upgrade_or]
++            glib::ControlFlow::Break,
++            move |_, message| {
++                let is_saved = match message.view() {
++                    // Nothing in it when the video ended before the next frame
++                    gst::MessageView::Eos(_) => path.metadata().is_ok_and(|m| m.len() > 0),
++                    gst::MessageView::Error(err) => {
++                        log::error!("Could not save a frame of the video: {err:?}");
++                        false
++                    }
++                    _ => return glib::ControlFlow::Continue,
++                };
++                if !is_saved {
++                    let _ = std::fs::remove_file(&path);
++                }
++                obj.on_video_frame_saved(is_saved.then(|| gio::File::for_path(&path)).as_ref());
++                glib::ControlFlow::Break
++            }
++        ));
++        let _ = pipeline.set_state(gst::State::Playing);
++        imp.video_frame.replace(Some((pipeline, watch.unwrap())));
++
++        // What the encoder gets. A copy, not to keep one of the camera's few buffers.
++        camerabin
++            .property::<gst::Element>("video-filter")
++            .static_pad("src")
++            .unwrap()
++            .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
++                if let Some(buffer) = info.buffer().and_then(|buffer| buffer.copy_deep().ok())
++                    && let Some(caps) = pad.current_caps()
++                {
++                    let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
++                    src.emit_by_name::<gst::FlowReturn>("push-sample", &[&sample]);
++                }
++                src.emit_by_name::<gst::FlowReturn>("end-of-stream", &[]);
++                gst::PadProbeReturn::Remove
++            });
++    }
++
++    fn on_video_frame_saved(&self, file: Option<&gio::File>) {
++        let imp = self.imp();
++
++        if let Some((pipeline, _)) = imp.video_frame.take() {
++            let _ = pipeline.set_state(gst::State::Null);
++        }
++        if imp.is_taking_picture.replace(false) {
++            self.emit_picture_done(file);
++        }
++    }
++
+     /// Starts recording a video.
+     ///
+     /// The recording will be saved to `location`. This method throws an error
+@@ -805,6 +903,12 @@ impl Viewfinder {
+     fn on_video_done(&self) {
+         self.imp().is_stopping_recording.set(false);
+ 
++        // There is no next frame for a picture.
++        if let Some((pipeline, _)) = self.imp().video_frame.borrow().as_ref() {
++            let src = pipeline.by_name("src").unwrap();
++            src.emit_by_name::<gst::FlowReturn>("end-of-stream", &[]);
++        }
++
+         if let Some(path) = self.imp().is_recording_video.take() {
+             self.notify_is_recording();
+             let file = gio::File::for_path(path);
+diff --git a/data/resources/ui/camera_controls.ui b/data/resources/ui/camera_controls.ui
+index 36a05f9..1fcf5f0 100644
+--- a/data/resources/ui/camera_controls.ui
++++ b/data/resources/ui/camera_controls.ui
+@@ -54,6 +54,19 @@
+             </style>
+           </object>
+         </child>
++        <child>
++          <object class="GtkButton" id="video_picture_button">
++            <property name="valign">center</property>
++            <property name="halign">center</property>
++            <property name="icon-name">camera-photo-symbolic</property>
++            <property name="tooltip-text" translatable="yes">Take Picture</property>
++            <property name="action-name">win.take-video-picture</property>
++            <style>
++              <class name="camerabutton" />
++              <class name="circular" />
++            </style>
++          </object>
++        </child>
+         <child>
+           <object class="GtkStackPage">
+             <property name="name">fake-widget</property>
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 088caea..cd005b5 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -500,8 +500,14 @@ impl Camera {
+         let imp = self.imp();
+         let window = self.root().and_downcast::<crate::Window>().unwrap();
+ 
+-        // We enable the shutter whenever picture-stored is emitted.
+-        window.set_shutter_enabled(false);
++        // While a video records the shutter ends it, and pictures have a button.
++        let is_recording = imp.viewfinder.is_recording();
++        // We enable them whenever picture-stored is emitted.
++        if is_recording {
++            window.action_set_enabled("win.take-video-picture", false);
++        } else {
++            window.set_shutter_enabled(false);
++        }
+ 
+         let filename = utils::picture_file_name(format);
+         let path = utils::pictures_dir()?.join(filename);
+@@ -510,7 +516,8 @@ impl Camera {
+         imp.flash_bin.flash();
+ 
+         let settings = imp.settings();
+-        if settings.boolean("play-shutter-sound") {
++        // It would be heard in the video.
++        if !is_recording && settings.boolean("play-shutter-sound") {
+             self.play_shutter_sound();
+         }
+ 
+@@ -619,14 +626,7 @@ impl Camera {
+         if imp.viewfinder.focus_state() != aperture::FocusState::Unknown {
+             imp.focus_ring.add_css_class("searching");
+         }
+-        self.end_focus_later(
+-            if lock {
+-                LOCK_TIMEOUT
+-            } else {
+-                SEARCH_TIMEOUT
+-            },
+-            lock,
+-        );
++        self.end_focus_later(if lock { LOCK_TIMEOUT } else { SEARCH_TIMEOUT }, lock);
+ 
+         true
+     }
+@@ -643,7 +643,10 @@ impl Camera {
+             return;
+         }
+ 
+-        for (class, is_set) in [("searching", state == Scanning), ("failed", state == Failed)] {
++        for (class, is_set) in [
++            ("searching", state == Scanning),
++            ("failed", state == Failed),
++        ] {
+             if is_set {
+                 imp.focus_ring.add_css_class(class);
+             } else {
+@@ -821,6 +824,7 @@ impl Camera {
+             move |_, file| {
+                 let window = obj.root().and_downcast::<crate::Window>().unwrap();
+                 window.set_shutter_enabled(true);
++                window.action_set_enabled("win.take-video-picture", true);
+                 // TODO Maybe report error via toast on None
+                 if let Some(file) = file {
+                     gallery.add_image(file);
+diff --git a/src/widgets/camera_controls.rs b/src/widgets/camera_controls.rs
+index 45cba8f..6d9345b 100644
+--- a/src/widgets/camera_controls.rs
++++ b/src/widgets/camera_controls.rs
+@@ -31,7 +31,10 @@ mod imp {
+         #[template_child]
+         pub camera_switch_button: TemplateChild<gtk::Button>,
+         #[template_child]
++        pub video_picture_button: TemplateChild<gtk::Button>,
++        #[template_child]
+         pub camera_menu_button_stack: TemplateChild<gtk::Stack>,
++        pub n_cameras: Cell<u32>,
+         #[template_child]
+         pub shutter_button: TemplateChild<crate::ShutterButton>,
+         #[template_child]
+@@ -203,6 +206,7 @@ impl CameraControls {
+ 
+     pub fn set_shutter_mode(&self, shutter_mode: crate::ShutterMode) {
+         self.imp().shutter_button.set_shutter_mode(shutter_mode);
++        self.update_camera_button();
+     }
+ 
+     pub fn set_gallery(&self, gallery: &crate::Gallery) {
+@@ -225,10 +229,22 @@ impl CameraControls {
+     }
+ 
+     pub fn update_visible_camera_button(&self, n_cameras: u32) {
++        self.imp().n_cameras.set(n_cameras);
++        self.update_camera_button();
++    }
++
++    fn update_camera_button(&self) {
+         let imp = self.imp();
++        // As stock: the camera does not change while a video records, and its
++        // button takes pictures.
++        if matches!(self.shutter_mode(), crate::ShutterMode::Recording) {
++            imp.camera_menu_button_stack
++                .set_visible_child(&imp.video_picture_button.get());
++            return;
++        }
+         // NOTE We have a stack with an empty bin so that hiding the button does
+         // not ruin the layout.
+-        match n_cameras {
++        match imp.n_cameras.get() {
+             0 | 1 => imp
+                 .camera_menu_button_stack
+                 .set_visible_child_name("fake-widget"),
+diff --git a/src/widgets/window.rs b/src/widgets/window.rs
+index 2596f15..8e78450 100644
+--- a/src/widgets/window.rs
++++ b/src/widgets/window.rs
+@@ -114,6 +114,15 @@ mod imp {
+                     }
+                 };
+             });
++            klass.install_action_async("win.take-video-picture", None, async |window, _, _| {
++                let imp = window.imp();
++                let format = imp.settings.enum_("picture-format").into();
++
++                if let Err(err) = imp.camera.take_picture(format).await {
++                    log::error!("Could not take picture: {err}");
++                    window.send_toast(&gettext("Could not take picture"));
++                }
++            });
+             klass.install_action("win.about", None, |window, _, _| {
+                 window.show_about_dialog();
+             });

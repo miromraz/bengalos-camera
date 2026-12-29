@@ -1,0 +1,23 @@
+--- a/spa/plugins/libcamera/libcamera-source.cpp
++++ b/spa/plugins/libcamera/libcamera-source.cpp
+@@ -768,8 +768,10 @@
+ static bool main_video_30(struct impl *impl, const spa_video_info &format)
+ {
++	const auto &id = impl->camera->id();
+ 	if (format.media_subtype != SPA_MEDIA_SUBTYPE_raw ||
+-	    impl->camera->id() != "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@2d")
++	    (id != "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@2d" &&
++	     id != "/base/soc@0/cci@ac4b000/i2c-bus@0/camera@1a"))
+ 		return false;
+ 	const auto &raw = format.info.raw;
+ 	return raw.format == SPA_VIDEO_FORMAT_NV12 &&
+ 	       raw.size.width == 1920 && raw.size.height == 1088 &&
+@@ -1582,7 +1584,7 @@
+ 	if (main_video_30(impl, *port->current_format) &&
+ 	    impl->camera->controls().count(&libcamera::controls::FrameDurationLimits)) {
+ 		session.set(libcamera::controls::FrameDurationLimits, { int64_t(33333), int64_t(33333) });
+-		spa_log_info(impl->log, "Main video 30 with %u buffers", port->streamConfig.bufferCount);
++		spa_log_info(impl->log, "A52 video 30 with %u buffers", port->streamConfig.bufferCount);
+ 	}
+ 	if ((res = impl->camera->start(&session)) < 0)
+ 		return res == -EACCES ? -EBUSY : res;

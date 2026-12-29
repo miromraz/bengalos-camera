@@ -1,0 +1,271 @@
+diff --git a/aperture/src/camera.rs b/aperture/src/camera.rs
+index ffac80a..3d75330 100644
+--- a/aperture/src/camera.rs
++++ b/aperture/src/camera.rs
+@@ -149,6 +149,20 @@ impl Camera {
+         )
+     }
+ 
++    /// The faces the camera detects, in the coordinates of
++    /// [`fn@Self::sensor_area`].
++    pub(crate) fn faces(&self) -> Vec<Area> {
++        let device = self.device();
++        if !device.has_property_with_type("faces", String::static_type()) {
++            return Vec::new();
++        }
++        device
++            .property::<Option<String>>("faces")
++            .iter()
++            .flat_map(|faces| faces.split(';').filter_map(Area::parse))
++            .collect()
++    }
++
+     /// Gets the `serial` of the device
+     ///
+     /// For newer pipewire versions this corresponds to the `target-object` of
+diff --git a/aperture/src/controls.rs b/aperture/src/controls.rs
+index fd5e8ce..20e1cff 100644
+--- a/aperture/src/controls.rs
++++ b/aperture/src/controls.rs
+@@ -57,7 +57,7 @@ impl Area {
+     pub(crate) fn parse(text: &str) -> Option<Self> {
+         let v = text
+             .split(',')
+-            .map(|n| n.trim().parse::<u16>().map(f64::from))
++            .map(|n| n.trim().parse::<i32>().map(f64::from))
+             .collect::<Result<Vec<_>, _>>()
+             .ok()?;
+         match v[..] {
+@@ -145,6 +145,40 @@ pub(crate) fn sensor_window(
+     }
+ }
+ 
++/// The part of the picture, from 0 to 1, that shows an area of the sensor: the
++/// other way round than [`sensor_window`].
++pub(crate) fn picture_area(area: &Area, orientation: &str, aspect: f64, crop: &Area) -> Area {
++    let (flipped, rotation) = match orientation.strip_prefix("flip-") {
++        Some(rotation) => (true, rotation),
++        None => (false, orientation),
++    };
++    let shown = crop.fitted(match rotation {
++        "rotate-90" | "rotate-270" => 1.0 / aspect,
++        _ => aspect,
++    });
++    let point = |x: f64, y: f64| {
++        let (s, t) = ((x - shown.x) / shown.width, (y - shown.y) / shown.height);
++        let (u, v) = match rotation {
++            "rotate-90" => (1.0 - t, s),
++            "rotate-180" => (1.0 - s, 1.0 - t),
++            "rotate-270" => (t, 1.0 - s),
++            _ => (s, t),
++        };
++        (if flipped { 1.0 - u } else { u }, v)
++    };
++    let (a, b) = (
++        point(area.x, area.y),
++        point(area.x + area.width, area.y + area.height),
++    );
++
++    Area {
++        x: a.0.min(b.0),
++        y: a.1.min(b.1),
++        width: (a.0 - b.0).abs(),
++        height: (a.1 - b.1).abs(),
++    }
++}
++
+ /// What the user chose. The camera forgets it whenever its stream starts, so it
+ /// is kept here.
+ #[derive(Debug, Default)]
+@@ -199,6 +233,8 @@ impl Settings {
+                 set(control.name(), value.to_send_value());
+             }
+         }
++        // The value of FaceDetectModeSimple
++        set("FaceDetectMode", 1.to_send_value());
+         set(
+             Control::ExposureValue.name(),
+             self.manual(Control::ExposureValue)
+@@ -303,6 +339,31 @@ mod tests {
+         assert_near(turned("flip-rotate-0"), (3468.0, 1734.0));
+     }
+ 
++    #[test]
++    fn test_picture_area() {
++        // The other way round than the window of a tap, in every direction
++        for rotation in ["rotate-0", "rotate-90", "rotate-180", "rotate-270"] {
++            for flip in ["", "flip-"] {
++                for (aspect, zoom) in [(0.75, 1.0), (4.0 / 3.0, 2.0), (16.0 / 9.0, 1.0)] {
++                    let orientation = format!("{flip}{rotation}");
++                    let crop = SENSOR.zoomed(zoom);
++                    let window = sensor_window((0.3, 0.6), &orientation, aspect, &crop);
++                    let area = picture_area(&window, &orientation, aspect, &crop);
++                    let (u, v) = centre(area);
++                    assert!(
++                        (u - 0.3).abs() < 1e-6 && (v - 0.6).abs() < 1e-6,
++                        "{orientation} {aspect}: {area:?}"
++                    );
++                    // Square on the screen, too
++                    assert!((area.width * aspect - area.height).abs() < 1e-6);
++                }
++            }
++        }
++        // A face beside the picture
++        let face = Area::parse("-100,-100,50,50").unwrap();
++        assert!(picture_area(&face, "rotate-0", 4.0 / 3.0, &SENSOR).x < 0.0);
++    }
++
+     #[test]
+     fn test_values() {
+         gst::init().expect("Failed to initialize gst");
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index b000766..f673988 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -6,13 +6,13 @@ use std::sync::LazyLock;
+ use gst::prelude::*;
+ use gtk::prelude::*;
+ use gtk::subclass::prelude::*;
+-use gtk::{gdk, gio, glib, graphene};
++use gtk::{gdk, gio, glib, graphene, gsk};
+ 
+ use crate::Control;
+ use crate::VideoFormat;
+ use crate::ViewfinderState;
+ use crate::code_detector::QrCodeDetector;
+-use crate::controls::{self, Settings};
++use crate::controls::{self, Area, Settings};
+ use crate::utils::{Size, caps as caps_utils};
+ 
+ /// Default bitrate
+@@ -73,6 +73,9 @@ mod imp {
+         pub settings: RefCell<Settings>,
+         /// The controls the camera has got since its stream started
+         pub sent_controls: RefCell<Option<gst::Structure>>,
++        /// Where the picture shows faces, from 0 to 1
++        pub faces: RefCell<Vec<Area>>,
++        pub faces_handler: RefCell<Option<(gst::Device, glib::SignalHandlerId)>>,
+         /// Width and height of pictures and videos in the direction of the sensor
+         pub ratio: Cell<Option<(i32, i32)>>,
+         /// Cut the viewfinder, videos and pictures to that ratio
+@@ -174,6 +177,7 @@ mod imp {
+ 
+             // What was chosen for one camera means little to the next.
+             self.settings.replace(Settings::default());
++            obj.watch_faces();
+ 
+             if obj.is_realized() && matches!(obj.state(), ViewfinderState::Ready) {
+                 obj.start_stream();
+@@ -455,9 +459,11 @@ mod imp {
+                 snapshot.translate(&graphene::Point::new(w, 0.0));
+                 snapshot.scale(-1.0, 1.0);
+                 self.parent_snapshot(snapshot);
++                self.obj().snapshot_faces(snapshot);
+                 snapshot.restore();
+             } else {
+                 self.parent_snapshot(snapshot);
++                self.obj().snapshot_faces(snapshot);
+             }
+         }
+     }
+@@ -1360,6 +1366,7 @@ impl Viewfinder {
+ 
+         self.imp().settings.borrow_mut().zoom = Some(zoom);
+         self.send_controls();
++        self.update_faces();
+     }
+ 
+     /// The minimum, maximum and default of a control, `None` if the camera does
+@@ -1450,6 +1457,92 @@ impl Viewfinder {
+         self.send_controls();
+     }
+ 
++    /// Draws frames around the faces the camera detects from now on.
++    fn watch_faces(&self) {
++        let imp = self.imp();
++
++        if let Some((device, handler)) = imp.faces_handler.take() {
++            device.disconnect(handler);
++        }
++        self.update_faces();
++
++        // PipeWire without that property has no faces.
++        if let Some(device) = self.camera().map(|camera| camera.device())
++            && device.has_property("faces")
++        {
++            let obj = glib::SendWeakRef::from(self.downgrade());
++            let handler = device.connect_notify(Some("faces"), move |_, _| {
++                let obj = obj.clone();
++                glib::MainContext::default().invoke(move || {
++                    if let Some(obj) = obj.upgrade() {
++                        obj.update_faces();
++                    }
++                });
++            });
++            imp.faces_handler.replace(Some((device, handler)));
++        }
++    }
++
++    fn update_faces(&self) {
++        let imp = self.imp();
++        let aspect = self.aspect_ratio();
++        let faces: Vec<Area> = match self.camera() {
++            Some(camera) if aspect > 0.0 => camera.sensor_area().map(|sensor| {
++                let crop = sensor.zoomed(if can_crop(&camera) { self.zoom() } else { 1.0 });
++                let orientation = self.image_orientation();
++                camera
++                    .faces()
++                    .iter()
++                    .map(|face| controls::picture_area(face, &orientation, aspect, &crop))
++                    .collect()
++            }),
++            _ => None,
++        }
++        .unwrap_or_default();
++
++        if faces != imp.faces.replace(faces.clone()) {
++            self.queue_draw();
++        }
++    }
++
++    fn snapshot_faces(&self, snapshot: &gtk::Snapshot) {
++        // As the ring that shows where the camera focuses
++        const BORDER: f32 = 2.0;
++        const RADIUS: f32 = 12.0;
++
++        let faces = self.imp().faces.borrow();
++        let aspect = self.aspect_ratio();
++        if faces.is_empty() || aspect <= 0.0 {
++            return;
++        }
++
++        let (width, height) = (f64::from(self.width()), f64::from(self.height()));
++        let shown = width.min(height * aspect);
++        let rect = |area: &Area| {
++            graphene::Rect::new(
++                ((width - shown) / 2.0 + area.x * shown) as f32,
++                ((height - shown / aspect) / 2.0 + area.y * shown / aspect) as f32,
++                (area.width * shown) as f32,
++                (area.height * shown / aspect) as f32,
++            )
++        };
++
++        snapshot.push_clip(&rect(&Area {
++            x: 0.0,
++            y: 0.0,
++            width: 1.0,
++            height: 1.0,
++        }));
++        for face in faces.iter() {
++            snapshot.append_border(
++                &gsk::RoundedRect::from_rect(rect(face), RADIUS),
++                &[BORDER; 4],
++                &[gdk::RGBA::WHITE; 4],
++            );
++        }
++        snapshot.pop();
++    }
++
+     /// The tag that tells how to turn the stream to show it.
+     fn image_orientation(&self) -> String {
+         let pad = self

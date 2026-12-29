@@ -1,0 +1,37 @@
+[Unit]
+Description=a52q stock 3A socket
+
+[Socket]
+ListenStream=/run/a52q-3a/3a.sock
+# other tuning: config.json "variants"
+ListenStream=/run/a52q-3a/3a-video.sock
+ListenStream=/run/a52q-3a/3a-samsung.sock
+ListenStream=/run/a52q-3a/3a-samsung-video.sock
+# the main camera's 4624x2604 mode: "wide" in the config's "cameras"
+ListenStream=/run/a52q-3a/3a-wide.sock
+ListenStream=/run/a52q-3a/3a-wide-video.sock
+ListenStream=/run/a52q-3a/3a-wide-samsung.sock
+ListenStream=/run/a52q-3a/3a-wide-samsung-video.sock
+# the other cameras: config.json "cameras"
+ListenStream=/run/a52q-3a/3a-front.sock
+ListenStream=/run/a52q-3a/3a-front-video.sock
+ListenStream=/run/a52q-3a/3a-front-samsung.sock
+ListenStream=/run/a52q-3a/3a-front-samsung-video.sock
+ListenStream=/run/a52q-3a/3a-uw.sock
+ListenStream=/run/a52q-3a/3a-uw-video.sock
+ListenStream=/run/a52q-3a/3a-uw-samsung.sock
+ListenStream=/run/a52q-3a/3a-uw-samsung-video.sock
+ListenStream=/run/a52q-3a/3a-macro.sock
+ListenStream=/run/a52q-3a/3a-macro-video.sock
+ListenStream=/run/a52q-3a/3a-macro-samsung.sock
+ListenStream=/run/a52q-3a/3a-macro-samsung-video.sock
+ListenStream=/run/a52q-3a/3a-depth.sock
+ListenStream=/run/a52q-3a/3a-depth-video.sock
+ListenStream=/run/a52q-3a/3a-depth-samsung.sock
+ListenStream=/run/a52q-3a/3a-depth-samsung-video.sock
+# the user libcamera runs as
+SocketGroup=video
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

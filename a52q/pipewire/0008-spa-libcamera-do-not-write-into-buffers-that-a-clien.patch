@@ -1,0 +1,209 @@
+diff --git a/spa/plugins/libcamera/libcamera-source.cpp b/spa/plugins/libcamera/libcamera-source.cpp
+index acc0fed..911264b 100644
+--- a/spa/plugins/libcamera/libcamera-source.cpp
++++ b/spa/plugins/libcamera/libcamera-source.cpp
+@@ -58,6 +58,9 @@ namespace {
+ 
+ #define BUFFER_FLAG_OUTSTANDING	(1<<0)
+ 
++/* The camera always keeps this many buffers, also when the clients are slow */
++#define MIN_CAMERA_BUFFERS	2
++
+ struct buffer {
+ 	uint32_t id;
+ 	uint32_t flags;
+@@ -65,6 +68,7 @@ struct buffer {
+ 	struct spa_buffer *outbuf;
+ 	struct spa_meta_header *h;
+ 	struct spa_meta_videotransform *videotransform;
++	struct spa_meta_busy *busy;
+ };
+ 
+ struct port {
+@@ -80,6 +84,8 @@ struct port {
+ 	struct buffer buffers[MAX_BUFFERS];
+ 	uint32_t n_buffers = 0;
+ 	struct spa_list queue;
++	struct spa_list held;	/* the clients had these and may still read them */
++	uint32_t n_held = 0;
+ 
+ 	static constexpr uint64_t info_all = SPA_PORT_CHANGE_MASK_FLAGS |
+ 		SPA_PORT_CHANGE_MASK_PROPS | SPA_PORT_CHANGE_MASK_PARAMS;
+@@ -104,6 +110,7 @@ struct port {
+ 		: impl(impl)
+ 	{
+ 		spa_list_init(&queue);
++		spa_list_init(&held);
+ 
+ 		params[PORT_PropInfo] = SPA_PARAM_INFO(SPA_PARAM_PropInfo, SPA_PARAM_INFO_READ);
+ 		params[PORT_EnumFormat] = SPA_PARAM_INFO(SPA_PARAM_EnumFormat, SPA_PARAM_INFO_READ);
+@@ -228,8 +235,14 @@ struct impl {
+ 			spa_loop_invoke(main_loop, set_results, 0, &sent_results,
+ 					sizeof(sent_results), true, this);
+ 
+-		for (auto& p : out_ports)
++		/* All buffers go to the camera at the next start. */
++		for (auto& p : out_ports) {
+ 			spa_list_init(&p.queue);
++			spa_list_init(&p.held);
++			p.n_held = 0;
++			for (auto& b : p.buffers)
++				b.flags = 0;
++		}
+ 	}
+ };
+ 
+@@ -324,6 +337,74 @@ int spa_libcamera_buffer_recycle(struct impl *impl, struct port *port, uint32_t
+ 	return 0;
+ }
+ 
++bool is_busy(const struct buffer *b)
++{
++	return b->busy && SPA_ATOMIC_LOAD(b->busy->count) > 0;
++}
++
++void hold_buffer(struct port *port, struct buffer *b)
++{
++	spa_list_append(&port->held, &b->link);
++	port->n_held++;
++}
++
++/* The link does not wait for the clients and hands no buffer back. So the camera gets
++ * a buffer only when nobody reads it (SPA_META_Busy). A slow client counts itself late:
++ * look at the buffer that went out last only the next time. */
++int recycle_buffers(struct impl *impl, struct port *port, struct spa_io_buffers *io)
++{
++	struct buffer *b, *t;
++	int res = 0;
++
++	spa_list_for_each_safe(b, t, &port->held, link) {
++		if (is_busy(b))
++			continue;
++
++		spa_list_remove(&b->link);
++		port->n_held--;
++		if (int r = spa_libcamera_buffer_recycle(impl, port, b->id); r < 0)
++			res = r;
++	}
++
++	if (io->buffer_id < port->n_buffers) {
++		b = &port->buffers[io->buffer_id];
++		io->buffer_id = SPA_ID_INVALID;
++		if (SPA_FLAG_IS_SET(b->flags, BUFFER_FLAG_OUTSTANDING))
++			hold_buffer(port, b);
++	}
++
++	return res;
++}
++
++/* Gives the clients the oldest picture of the queue; false if they can not have it */
++bool send_buffer(struct impl *impl, struct port *port, struct spa_io_buffers *io)
++{
++	struct buffer *b = spa_list_first(&port->queue, struct buffer, link);
++
++	spa_list_remove(&b->link);
++	SPA_FLAG_SET(b->flags, BUFFER_FLAG_OUTSTANDING);
++
++	/* ponytail: a client that is killed while another one runs never frees
++	 * its buffers; if it had this many, the other one gets no more frames. */
++	if (port->n_held + 1 + MIN_CAMERA_BUFFERS > port->n_buffers) {
++		spa_log_debug(impl->log, "%p: clients are slow, drop %" PRIu32, impl, b->id);
++		spa_libcamera_buffer_recycle(impl, port, b->id);
++		return false;
++	}
++	/* A client took it very late, or had it since before the camera started. If it
++	 * got it again it would count twice, but free it only once. */
++	if (is_busy(b)) {
++		hold_buffer(port, b);
++		return false;
++	}
++
++	io->buffer_id = b->id;
++	io->status = SPA_STATUS_HAVE_DATA;
++	spa_log_trace(impl->log, "%p: now queued %" PRIu32, impl, b->id);
++
++	return true;
++}
++
+ void freeBuffers(struct impl *impl, struct port *port)
+ {
+ 	impl->requestPool.clear();
+@@ -1248,16 +1329,9 @@ void handle_completed_request(struct impl *impl, libcamera::Request *request)
+ 		SPA_FLAG_SET(b->flags, BUFFER_FLAG_OUTSTANDING);
+ 		spa_libcamera_buffer_recycle(impl, port, b->id);
+ 	} else if (io->status != SPA_STATUS_HAVE_DATA) {
+-		if (io->buffer_id < port->n_buffers)
+-			spa_libcamera_buffer_recycle(impl, port, io->buffer_id);
+-
+-		b = spa_list_first(&port->queue, struct buffer, link);
+-		spa_list_remove(&b->link);
+-		SPA_FLAG_SET(b->flags, BUFFER_FLAG_OUTSTANDING);
+-
+-		io->buffer_id = b->id;
+-		io->status = SPA_STATUS_HAVE_DATA;
+-		spa_log_trace(impl->log, "%p: now queued %" PRIu32, impl, b->id);
++		recycle_buffers(impl, port, io);
++		if (!send_buffer(impl, port, io))
++			return;
+ 	}
+ 
+ 	spa_node_call_ready(&impl->callbacks, SPA_STATUS_HAVE_DATA);
+@@ -1364,6 +1438,8 @@ spa_libcamera_alloc_buffers(struct impl *impl, struct port *port,
+ 
+ 		b->videotransform = (struct spa_meta_videotransform*)spa_buffer_find_meta_data(
+ 			buffers[i], SPA_META_VideoTransform, sizeof(*b->videotransform));
++		b->busy = (struct spa_meta_busy*)spa_buffer_find_meta_data(
++			buffers[i], SPA_META_Busy, sizeof(*b->busy));
+ 		if (b->videotransform) {
+ 			b->videotransform->transform =
+ 				libcamera_orientation_to_spa_transform_value(impl->config->orientation);
+@@ -1961,6 +2037,12 @@ next:
+ 				SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoTransform),
+ 				SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_videotransform)));
+ 			break;
++		case 2:
++			param = (struct spa_pod*)spa_pod_builder_add_object(&b,
++				SPA_TYPE_OBJECT_ParamMeta, id,
++				SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Busy),
++				SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_busy)));
++			break;
+ 		default:
+ 			return 0;
+ 		}
+@@ -2250,7 +2332,6 @@ int impl_node_process(void *object)
+ 	int res;
+ 	struct spa_io_buffers *io;
+ 	struct port *port;
+-	struct buffer *b;
+ 
+ 	spa_return_val_if_fail(impl != nullptr, -EINVAL);
+ 
+@@ -2267,25 +2348,11 @@ int impl_node_process(void *object)
+ 		return SPA_STATUS_HAVE_DATA;
+ 	}
+ 
+-	if (io->buffer_id < port->n_buffers) {
+-		if ((res = spa_libcamera_buffer_recycle(impl, port, io->buffer_id)) < 0)
+-			return res;
+-
+-		io->buffer_id = SPA_ID_INVALID;
+-	}
++	if ((res = recycle_buffers(impl, port, io)) < 0)
++		return res;
+ 
+-	if (spa_list_is_empty(&port->queue)) {
++	if (spa_list_is_empty(&port->queue) || !send_buffer(impl, port, io))
+ 		return SPA_STATUS_OK;
+-	}
+-
+-	b = spa_list_first(&port->queue, struct buffer, link);
+-	spa_list_remove(&b->link);
+-	SPA_FLAG_SET(b->flags, BUFFER_FLAG_OUTSTANDING);
+-
+-	spa_log_trace(impl->log, "%p: dequeue buffer %d", impl, b->id);
+-
+-	io->buffer_id = b->id;
+-	io->status = SPA_STATUS_HAVE_DATA;
+ 
+ 	return SPA_STATUS_HAVE_DATA;
+ }

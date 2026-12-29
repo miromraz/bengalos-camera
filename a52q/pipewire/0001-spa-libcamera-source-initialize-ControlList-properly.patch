@@ -1,0 +1,15 @@
+diff --git a/spa/plugins/libcamera/libcamera-source.cpp b/spa/plugins/libcamera/libcamera-source.cpp
+index a9095d4..2bcd6f5 100644
+--- a/spa/plugins/libcamera/libcamera-source.cpp
++++ b/spa/plugins/libcamera/libcamera-source.cpp
+@@ -2152,7 +2152,9 @@ impl::impl(spa_log *log, spa_loop *data_loop, spa_system *system,
+ 	  manager(std::move(manager)),
+ 	  camera(std::move(camera)),
+ 	  config(std::move(config)),
+-	  allocator(this->camera)
++	  allocator(this->camera),
++	  ctrls(this->camera->controls()),
++	  initial_controls(this->camera->controls())
+ {
+ 	libcamera_log_topic_init(log);
+ 

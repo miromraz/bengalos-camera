@@ -1,0 +1,38 @@
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -334,6 +334,35 @@
+             let videoconvert_video = gst::ElementFactory::make("videoconvert")
+                 .build()
+                 .expect("Missing GStreamer Base Plug-ins");
++            // PipeWire variable-rate frames may arrive without duration. At
++            // EOS mp4mux has no next timestamp to subtract and the final
++            // sample falls outside the edit list. Estimate only missing
++            // durations using the last adjacent pair in this segment.
++            let previous = std::sync::Mutex::new(None::<gst::ClockTime>);
++            videoconvert_video.static_pad("src").unwrap().add_probe(
++                gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
++                move |_, info| {
++                    let mut last = previous.lock().unwrap();
++                    if let Some(buffer) = info.buffer_mut() {
++                        let discontinuity = buffer.flags().contains(gst::BufferFlags::DISCONT);
++                        let pts = buffer.pts();
++                        if !discontinuity
++                            && buffer.duration().is_none_or(|d| d == gst::ClockTime::ZERO)
++                            && let (Some(now), Some(before)) = (pts, *last)
++                            && now > before
++                            && now - before <= gst::ClockTime::from_mseconds(200)
++                        {
++                            buffer.make_mut().set_duration(now - before);
++                        }
++                        *last = pts;
++                    } else if let Some(event) = info.event()
++                        && matches!(event.view(), gst::EventView::Segment(_) | gst::EventView::Eos(_))
++                    {
++                        *last = None;
++                    }
++                    gst::PadProbeReturn::Ok
++                },
++            );
+             camerabin.set_property("video-filter", crop_bin(&crops[1], &videoconvert_video));
+ 
+             let caps_video = gst_video::video_make_raw_caps(&[

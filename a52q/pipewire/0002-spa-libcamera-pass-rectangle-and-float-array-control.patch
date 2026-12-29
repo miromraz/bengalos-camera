@@ -1,0 +1,227 @@
+diff --git a/spa/plugins/libcamera/libcamera-source.cpp b/spa/plugins/libcamera/libcamera-source.cpp
+index 2bcd6f5..f0827d1 100644
+--- a/spa/plugins/libcamera/libcamera-source.cpp
++++ b/spa/plugins/libcamera/libcamera-source.cpp
+@@ -11,6 +11,7 @@
+ #include <span>
+ #include <type_traits>
+ #include <utility>
++#include <vector>
+ 
+ #include <sys/mman.h>
+ 
+@@ -40,6 +41,8 @@
+ #include <libcamera/control_ids.h>
+ #include <libcamera/stream.h>
+ #include <libcamera/formats.h>
++#include <libcamera/geometry.h>
++#include <libcamera/property_ids.h>
+ #include <libcamera/framebuffer.h>
+ #include <libcamera/framebuffer_allocator.h>
+ 
+@@ -161,6 +164,8 @@ struct impl {
+ 
+ 	ControlList ctrls;
+ 	ControlList initial_controls;
++	/* When the camera stopped, to tell a change of format from another client */
++	uint64_t stopped = 0;
+ 	bool active = false;
+ 	bool acquired = false;
+ 
+@@ -244,9 +249,6 @@ int spa_libcamera_open(struct impl *impl)
+ 
+ 	spa_assert(!impl->allocator.allocated());
+ 
+-	const ControlInfoMap &controls = impl->camera->controls();
+-	setup_initial_controls(controls, impl->initial_controls);
+-
+ 	impl->acquired = true;
+ 	return 0;
+ }
+@@ -770,12 +772,54 @@ uint32_t prop_id_to_control(uint32_t prop_id)
+ 	return SPA_ID_INVALID;
+ }
+ 
++/* An array pod of n rectangles as 4 * n Int: x, y, width, height */
+ [[nodiscard]]
+-ControlValue control_value_from_pod(const libcamera::ControlId& cid, const spa_pod *value, const void *body)
++ControlValue control_value_from_array(const libcamera::ControlId& cid, const spa_pod *value, const void *body)
+ {
+-	if (cid.isArray())
++	const auto *array = static_cast<const spa_pod_array_body *>(body);
++
++	if (value->type != SPA_TYPE_Array || value->size <= sizeof(*array) ||
++	    array->child.size != 4)
+ 		return {};
+ 
++	const auto *data = SPA_PTROFF(array, sizeof(*array), const void);
++	const size_t count = (value->size - sizeof(*array)) / array->child.size;
++
++	switch (cid.type()) {
++	case libcamera::ControlTypeRectangle: {
++		if (array->child.type != SPA_TYPE_Int || count % 4 || (!cid.isArray() && count != 4))
++			return {};
++
++		std::vector<libcamera::Rectangle> v;
++		for (size_t i = 0; i < count; i += 4) {
++			const auto *r = static_cast<const int32_t *>(data) + i;
++			if (r[2] < 0 || r[3] < 0)
++				return {};
++			v.emplace_back(r[0], r[1], r[2], r[3]);
++		}
++
++		if (!cid.isArray())
++			return v[0];
++		return libcamera::Span<const libcamera::Rectangle>(v);
++	}
++	case libcamera::ControlTypeFloat: {
++		if (array->child.type != SPA_TYPE_Float || !cid.isArray() ||
++		    (cid.size() != libcamera::dynamic_extent && cid.size() != count))
++			return {};
++
++		return libcamera::Span<const float>(static_cast<const float *>(data), count);
++	}
++	default:
++		return {};
++	}
++}
++
++[[nodiscard]]
++ControlValue control_value_from_pod(const libcamera::ControlId& cid, const spa_pod *value, const void *body)
++{
++	if (cid.isArray() || cid.type() == libcamera::ControlTypeRectangle)
++		return control_value_from_array(cid, value, body);
++
+ 	switch (cid.type()) {
+ 	case libcamera::ControlTypeBool: {
+ 		bool v;
+@@ -874,7 +918,11 @@ std::array<T, 3> control_info_to_range(const libcamera::ControlInfo& cinfo)
+ spa_pod *control_details_to_pod(spa_pod_builder& b,
+ 				const libcamera::ControlId& cid, const libcamera::ControlInfo& cinfo)
+ {
+-	if (cid.isArray())
++	const bool is_rectangle = cid.type() == libcamera::ControlTypeRectangle;
++
++	if (cid.isArray() && !is_rectangle && cid.type() != libcamera::ControlTypeFloat)
++		return nullptr;
++	if (cinfo.min().isNone() || cinfo.max().isNone() || cinfo.min().isArray())
+ 		return nullptr;
+ 
+ 	auto id = control_to_prop_id(cid.id());
+@@ -923,9 +971,25 @@ spa_pod *control_details_to_pod(spa_pod_builder& b,
+ 					0);
+ 			break;
+ 		}
++		case ControlTypeRectangle: {
++			/* The limits of every coordinate and size, in an array of 4 Int each */
++			const auto max = cinfo.max().get<libcamera::Rectangle>();
++
++			spa_pod_builder_add(&b,
++					SPA_PROP_INFO_type, SPA_POD_CHOICE_RANGE_Int(
++							0, 0, static_cast<int32_t>(std::max(max.x + max.width,
++											    max.y + max.height))),
++					0);
++			break;
++		}
+ 		default:
+ 			return nullptr;
+ 		}
++
++		if (cid.isArray() || is_rectangle)
++			spa_pod_builder_add(&b,
++					SPA_PROP_INFO_container, SPA_POD_Id(SPA_TYPE_Array),
++					0);
+ 	}
+ 	else {
+ 		spa_pod_frame f;
+@@ -1023,6 +1087,12 @@ int spa_libcamera_apply_controls(struct impl *impl, libcamera::ControlList&& con
+ 			const auto *d = static_cast<const invoke_data *>(data);
+ 			auto *impl = static_cast<struct impl *>(user_data);
+ 
++			/* A trigger is an event, the others stay: setup_start_controls() */
++			for (const auto& [id, value] : *d->controls) {
++				if (id != libcamera::controls::AF_TRIGGER)
++					impl->initial_controls.set(id, value);
++			}
++
+ 			impl->ctrls.merge(std::move(*d->controls),
+ 					  libcamera::ControlList::MergePolicy::OverwriteExisting);
+ 
+@@ -1325,6 +1395,32 @@ void impl::requestComplete(libcamera::Request *request)
+ 
+ }
+ 
++uint64_t get_time_ns(struct impl *impl)
++{
++	struct timespec now;
++
++	spa_system_clock_gettime(impl->system, CLOCK_MONOTONIC, &now);
++	return SPA_TIMESPEC_TO_NSEC(&now);
++}
++
++/*
++ * A client changes the format for a still, which restarts the camera: it starts
++ * again with the controls set so far, or the still would lose the zoom and the
++ * exposure of the viewfinder. The next client, some seconds later, must not get
++ * them: it starts with those set since the camera stopped.
++ */
++void setup_start_controls(struct impl *impl)
++{
++	const bool restart = impl->stopped &&
++		get_time_ns(impl) - impl->stopped < 2 * SPA_NSEC_PER_SEC;
++	ControlList controls(impl->camera->controls());
++
++	setup_initial_controls(impl->camera->controls(), controls);
++	controls.merge(restart ? impl->initial_controls : impl->ctrls,
++		       libcamera::ControlList::MergePolicy::OverwriteExisting);
++	impl->initial_controls = std::move(controls);
++}
++
+ int spa_libcamera_stream_on(struct impl *impl)
+ {
+ 	struct port *port = &impl->out_ports[0];
+@@ -1338,6 +1434,8 @@ int spa_libcamera_stream_on(struct impl *impl)
+ 	if (impl->active)
+ 		return 0;
+ 
++	setup_start_controls(impl);
++
+ 	spa_log_info(impl->log, "starting camera %s", impl->camera->id().c_str());
+ 	if ((res = impl->camera->start(&impl->initial_controls)) < 0)
+ 		return res == -EACCES ? -EBUSY : res;
+@@ -1392,6 +1490,8 @@ int spa_libcamera_stream_off(struct impl *impl)
+ 	spa_log_info(impl->log, "stopping camera %s", impl->camera->id().c_str());
+ 
+ 	impl->stop();
++	impl->stopped = get_time_ns(impl);
++	impl->ctrls.clear();
+ 
+ 	return 0;
+ }
+@@ -1605,17 +1705,25 @@ int impl_node_send_command(void *object, const struct spa_command *command)
+ 
+ void emit_node_info(struct impl *impl, bool full)
+ {
+-	static const struct spa_dict_item info_items[] = {
++	/* The coordinates of the ScalerCrop and AfWindows controls */
++	char crop[64] = "";
++	if (auto max = impl->camera->properties().get(libcamera::properties::ScalerCropMaximum))
++		spa_scnprintf(crop, sizeof(crop), "%d,%d,%u,%u", max->x, max->y, max->width, max->height);
++
++	const struct spa_dict_item info_items[] = {
+ 		{ SPA_KEY_DEVICE_API, "libcamera" },
+ 		{ SPA_KEY_MEDIA_CLASS, "Video/Source" },
+ 		{ SPA_KEY_MEDIA_ROLE, "Camera" },
+ 		{ SPA_KEY_NODE_DRIVER, "true" },
++		{ "api.libcamera.scaler-crop-maximum", crop },
+ 	};
+ 	uint64_t old = full ? impl->info.change_mask : 0;
+ 	if (full)
+ 		impl->info.change_mask = impl->info_all;
+ 	if (impl->info.change_mask) {
+ 		struct spa_dict dict = SPA_DICT_INIT_ARRAY(info_items);
++		if (!*crop)
++			dict.n_items--;
+ 		impl->info.props = &dict;
+ 		spa_node_emit_info(&impl->hooks, &impl->info);
+ 		impl->info.change_mask = old;

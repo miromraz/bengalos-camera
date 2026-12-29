@@ -1,0 +1,14 @@
+[Unit]
+Description=a52q stock multi-frame photo libraries socket
+
+[Socket]
+ListenStream=/run/a52q-3a/mf.sock
+# one connection, one process: one photo
+Accept=yes
+MaxConnections=2
+# the user libcamera runs as
+SocketGroup=video
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

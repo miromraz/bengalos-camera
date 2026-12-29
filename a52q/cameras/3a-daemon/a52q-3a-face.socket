@@ -1,0 +1,14 @@
+[Unit]
+Description=a52q stock face detector socket
+
+[Socket]
+ListenStream=/run/a52q-3a/face.sock
+# a detector of its own for every stream
+Accept=yes
+MaxConnections=2
+# the user libcamera runs as
+SocketGroup=video
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

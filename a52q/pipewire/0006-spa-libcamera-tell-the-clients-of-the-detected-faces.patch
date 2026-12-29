@@ -1,0 +1,254 @@
+diff --git a/spa/plugins/libcamera/libcamera-source.cpp b/spa/plugins/libcamera/libcamera-source.cpp
+index f0827d1..a46ec13 100644
+--- a/spa/plugins/libcamera/libcamera-source.cpp
++++ b/spa/plugins/libcamera/libcamera-source.cpp
+@@ -119,11 +119,14 @@ struct port {
+ 	}
+ };
+ 
++int set_faces(struct spa_loop *, bool, uint32_t, const void *, size_t, void *);
++
+ struct impl {
+ 	struct spa_handle handle;
+ 	struct spa_node node = {};
+ 
+ 	struct spa_log *log;
++	struct spa_loop *main_loop;
+ 	struct spa_loop *data_loop;
+ 	struct spa_system *system;
+ 
+@@ -169,7 +172,12 @@ struct impl {
+ 	bool active = false;
+ 	bool acquired = false;
+ 
+-	impl(spa_log *log, spa_loop *data_loop, spa_system *system,
++	/* The faces the clients know of: of the main loop, and as the data loop sent them */
++	std::array<char, 512> faces = {};
++	std::array<char, 512> sent_faces = {};
++	uint64_t sent_faces_time = 0;
++
++	impl(spa_log *log, spa_loop *main_loop, spa_loop *data_loop, spa_system *system,
+ 	     std::shared_ptr<CameraManager> manager, std::shared_ptr<Camera> camera,
+ 	     std::unique_ptr<CameraConfiguration> config);
+ 
+@@ -203,6 +211,11 @@ struct impl {
+ 		completed_requests_rb = SPA_RINGBUFFER_INIT();
+ 		active = false;
+ 
++		/* This also runs what the data loop left for the main loop, which is here. */
++		sent_faces = {};
++		if (main_loop)
++			spa_loop_invoke(main_loop, set_faces, 0, "", 1, true, this);
++
+ 		for (auto& p : out_ports)
+ 			spa_list_init(&p.queue);
+ 	}
+@@ -1102,6 +1115,38 @@ int spa_libcamera_apply_controls(struct impl *impl, libcamera::ControlList&& con
+ 	);
+ }
+ 
++/*
++ * Hand the faces the camera detects to the main loop when they change, for the
++ * properties of the node. All its clients get these, hence ten times a second at
++ * most.
++ */
++void report_faces(struct impl *impl, const ControlList &metadata, uint64_t now)
++{
++	std::array<char, sizeof(impl->faces)> text = {};
++	size_t len = 0;
++
++	if (!impl->main_loop || now - impl->sent_faces_time < SPA_NSEC_PER_SEC / 10)
++		return;
++
++	if (auto faces = metadata.get(libcamera::controls::draft::FaceDetectFaceRectangles)) {
++		for (const libcamera::Rectangle &face : *faces) {
++			char item[64];
++			size_t n = spa_scnprintf(item, sizeof(item), "%s%d,%d,%u,%u", len ? ";" : "",
++						 face.x, face.y, face.width, face.height);
++			if (len + n >= text.size())
++				break;
++			memcpy(&text[len], item, n);
++			len += n;
++		}
++	}
++	if (text == impl->sent_faces)
++		return;
++
++	impl->sent_faces = text;
++	impl->sent_faces_time = now;
++	spa_loop_invoke(impl->main_loop, set_faces, 0, text.data(), len + 1, false, impl);
++}
++
+ void handle_completed_request(struct impl *impl, libcamera::Request *request)
+ {
+ 	const auto request_id = request->cookie();
+@@ -1176,6 +1221,8 @@ void handle_completed_request(struct impl *impl, libcamera::Request *request)
+ 			d->chunk->flags |= SPA_CHUNK_FLAG_CORRUPTED;
+ 	}
+ 
++	report_faces(impl, request->metadata(), fmd.timestamp);
++
+ 	request->reuse(libcamera::Request::ReuseFlag::ReuseBuffers);
+ 
+ 	spa_list_append(&port->queue, &b->link);
+@@ -1715,6 +1762,8 @@ void emit_node_info(struct impl *impl, bool full)
+ 		{ SPA_KEY_MEDIA_CLASS, "Video/Source" },
+ 		{ SPA_KEY_MEDIA_ROLE, "Camera" },
+ 		{ SPA_KEY_NODE_DRIVER, "true" },
++		/* In the same coordinates: "x,y,width,height" of each, with ";" between */
++		{ "api.libcamera.faces", impl->faces.data() },
+ 		{ "api.libcamera.scaler-crop-maximum", crop },
+ 	};
+ 	uint64_t old = full ? impl->info.change_mask : 0;
+@@ -1730,6 +1779,20 @@ void emit_node_info(struct impl *impl, bool full)
+ 	}
+ }
+ 
++int set_faces(struct spa_loop *, bool, uint32_t, const void *data, size_t size, void *user_data)
++{
++	auto *impl = static_cast<struct impl *>(user_data);
++	std::array<char, sizeof(impl->faces)> faces = {};
++
++	memcpy(faces.data(), data, SPA_MIN(size, faces.size() - 1));
++	if (faces != impl->faces) {
++		impl->faces = faces;
++		impl->info.change_mask |= SPA_NODE_CHANGE_MASK_PROPS;
++		emit_node_info(impl, false);
++	}
++	return 0;
++}
++
+ void emit_port_info(struct impl *impl, struct port *port, bool full)
+ {
+ 	static const struct spa_dict_item info_items[] = {
+@@ -2249,11 +2312,12 @@ int impl_clear(struct spa_handle *handle)
+ 	return 0;
+ }
+ 
+-impl::impl(spa_log *log, spa_loop *data_loop, spa_system *system,
++impl::impl(spa_log *log, spa_loop *main_loop, spa_loop *data_loop, spa_system *system,
+ 	   std::shared_ptr<CameraManager> manager, std::shared_ptr<Camera> camera,
+ 	   std::unique_ptr<CameraConfiguration> config)
+ 	: handle({ SPA_VERSION_HANDLE, impl_get_interface, impl_clear }),
+ 	  log(log),
++	  main_loop(main_loop),
+ 	  data_loop(data_loop),
+ 	  system(system),
+ 	  out_ports{{this}},
+@@ -2307,6 +2371,7 @@ impl_init(const struct spa_handle_factory *factory,
+ 	spa_return_val_if_fail(handle != nullptr, -EINVAL);
+ 
+ 	auto log = static_cast<spa_log *>(spa_support_find(support, n_support, SPA_TYPE_INTERFACE_Log));
++	auto main_loop = static_cast<spa_loop *>(spa_support_find(support, n_support, SPA_TYPE_INTERFACE_Loop));
+ 	auto data_loop = static_cast<spa_loop *>(spa_support_find(support, n_support, SPA_TYPE_INTERFACE_DataLoop));
+ 	auto system = static_cast<spa_system *>(spa_support_find(support, n_support, SPA_TYPE_INTERFACE_System));
+ 
+@@ -2342,7 +2407,7 @@ impl_init(const struct spa_handle_factory *factory,
+ 		return -EINVAL;
+ 	}
+ 
+-	new (handle) impl(log, data_loop, system,
++	new (handle) impl(log, main_loop, data_loop, system,
+ 			  std::move(manager), std::move(camera),
+ 			  std::move(config));
+ 
+diff --git a/src/gst/gstpipewiredeviceprovider.c b/src/gst/gstpipewiredeviceprovider.c
+index 8cfaf93..137fea1 100644
+--- a/src/gst/gstpipewiredeviceprovider.c
++++ b/src/gst/gstpipewiredeviceprovider.c
+@@ -32,6 +32,7 @@ enum
+   PROP_SERIAL,
+   PROP_FD_DEVICE,
+   PROP_CONTROLS,
++  PROP_FACES,
+ };
+ 
+ enum
+@@ -108,6 +109,11 @@ gst_pipewire_device_get_property (GObject * object, guint prop_id,
+     case PROP_CONTROLS:
+       g_value_set_boxed (value, device->controls);
+       break;
++    case PROP_FACES:
++      GST_OBJECT_LOCK (device);
++      g_value_set_string (value, device->faces);
++      GST_OBJECT_UNLOCK (device);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -145,6 +151,7 @@ gst_pipewire_device_finalize (GObject * object)
+ 
+   g_weak_ref_clear (&device->provider);
+   g_clear_pointer (&device->controls, gst_structure_free);
++  g_clear_pointer (&device->faces, g_free);
+   G_OBJECT_CLASS (gst_pipewire_device_parent_class)->finalize (object);
+ }
+ 
+@@ -189,6 +196,19 @@ gst_pipewire_device_class_init (GstPipeWireDeviceClass * klass)
+           "The properties of the node that can be set", GST_TYPE_STRUCTURE,
+           G_PARAM_STATIC_STRINGS | G_PARAM_READABLE));
+ 
++  /**
++   * GstPipeWireDevice:faces:
++   *
++   * The faces a camera detects at the moment, as its node lists them in
++   * api.libcamera.faces: "x,y,width,height" of each with ";" between, in the
++   * coordinates of api.libcamera.scaler-crop-maximum. Changes are notified from
++   * a thread of the provider.
++   */
++  g_object_class_install_property (object_class, PROP_FACES,
++      g_param_spec_string ("faces", "Faces",
++          "The faces a camera detects", NULL,
++          G_PARAM_STATIC_STRINGS | G_PARAM_READABLE));
++
+   /**
+    * GstPipeWireDevice::set-controls:
+    * @values: a structure with a value for each control to set, by name
+@@ -628,6 +648,25 @@ static const struct pw_port_events port_events = {
+   .param = port_event_param
+ };
+ 
++/* ponytail: nd->dev stays the first device of the node if the default changes,
++ * the one sync_default_devices() puts in its place does not get the faces. */
++static void
++update_faces (struct node_data *nd)
++{
++  const char *faces = spa_dict_lookup (nd->info->props, "api.libcamera.faces");
++  GstPipeWireDevice *dev = nd->dev ? GST_PIPEWIRE_DEVICE_CAST (nd->dev) : NULL;
++
++  if (dev == NULL || g_strcmp0 (dev->faces, faces) == 0)
++    return;
++
++  GST_OBJECT_LOCK (dev);
++  g_free (dev->faces);
++  dev->faces = g_strdup (faces);
++  GST_OBJECT_UNLOCK (dev);
++
++  g_object_notify (G_OBJECT (dev), "faces");
++}
++
+ static void node_event_info(void *data, const struct pw_node_info *info)
+ {
+   struct node_data *node_data = data;
+@@ -637,6 +676,9 @@ static void node_event_info(void *data, const struct pw_node_info *info)
+ 
+   info = node_data->info = pw_node_info_update(node_data->info, info);
+ 
++  if (info->change_mask & PW_NODE_CHANGE_MASK_PROPS && info->props)
++    update_faces(node_data);
++
+   if (info->change_mask & PW_NODE_CHANGE_MASK_PARAMS) {
+     for (i = 0; i < info->n_params; i++) {
+       uint32_t id = info->params[i].id;
+diff --git a/src/gst/gstpipewiredeviceprovider.h b/src/gst/gstpipewiredeviceprovider.h
+index f23d7c7..0b8ea0e 100644
+--- a/src/gst/gstpipewiredeviceprovider.h
++++ b/src/gst/gstpipewiredeviceprovider.h
+@@ -37,6 +37,7 @@ struct _GstPipeWireDevice {
+   /* The provider, whose connection the controls go through */
+   GWeakRef            provider;
+   GstStructure       *controls;
++  gchar              *faces;
+ };
+ 
+ #define GST_TYPE_PIPEWIRE_DEVICE_PROVIDER (gst_pipewire_device_provider_get_type())

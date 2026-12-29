@@ -1,0 +1,117 @@
+diff --git a/data/resources/ui/shortcuts.ui b/data/resources/ui/shortcuts.ui
+index 1338a89..c71f94e 100644
+--- a/data/resources/ui/shortcuts.ui
++++ b/data/resources/ui/shortcuts.ui
+@@ -63,6 +63,36 @@
+             <property name="accelerator">C</property>
+           </object>
+         </child>
++        <child>
++          <object class="AdwShortcutsItem">
++            <property name="title" translatable="yes">Zoom In</property>
++            <property name="accelerator">plus</property>
++          </object>
++        </child>
++        <child>
++          <object class="AdwShortcutsItem">
++            <property name="title" translatable="yes">Zoom Out</property>
++            <property name="accelerator">minus</property>
++          </object>
++        </child>
++        <child>
++          <object class="AdwShortcutsItem">
++            <property name="title" translatable="yes">Reset Zoom</property>
++            <property name="accelerator">0</property>
++          </object>
++        </child>
++        <child>
++          <object class="AdwShortcutsItem">
++            <property name="title" translatable="yes">Next Lens</property>
++            <property name="accelerator">L</property>
++          </object>
++        </child>
++        <child>
++          <object class="AdwShortcutsItem">
++            <property name="title" translatable="yes">Focus on the Center</property>
++            <property name="accelerator">F</property>
++          </object>
++        </child>
+       </object>
+     </child>
+     <child>
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index e911cd5..a494860 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -171,6 +171,33 @@ mod imp {
+             controller.add_shortcut(create_shortcut("p", CaptureMode::Picture));
+             controller.add_shortcut(create_shortcut("r", CaptureMode::Video));
+ 
++            let actions: [(&str, fn(&super::Camera)); 5] = [
++                ("plus|equal|KP_Add", |obj| obj.zoom_by(1.25)),
++                ("minus|KP_Subtract", |obj| obj.zoom_by(0.8)),
++                ("0|KP_0", |obj| obj.zoom_by(0.0)),
++                ("l", |obj| obj.imp().camera_tools.select_next_lens()),
++                ("f", |obj| {
++                    let overlay = &obj.imp().overlay;
++                    let center = |size: i32| f64::from(size) / 2.0;
++                    obj.focus_at(center(overlay.width()), center(overlay.height()), false);
++                }),
++            ];
++            for (trigger, action) in actions {
++                controller.add_shortcut(Shortcut::new(
++                    ShortcutTrigger::parse_string(trigger),
++                    Some(CallbackAction::new(glib::clone!(
++                        #[weak]
++                        obj,
++                        #[upgrade_or]
++                        glib::Propagation::Proceed,
++                        move |_, _| {
++                            action(&obj);
++                            glib::Propagation::Stop
++                        }
++                    ))),
++                ));
++            }
++
+             obj.add_controller(controller);
+ 
+             provider.connect_camera_added(glib::clone!(
+@@ -526,6 +553,11 @@ impl Camera {
+         imp.overlay.add_controller(hold);
+     }
+ 
++    fn zoom_by(&self, factor: f64) {
++        let imp = self.imp();
++        imp.camera_tools.set_zoom(imp.viewfinder.zoom() * factor);
++    }
++
+     /// Focuses and meters on a point of the overlay, for some seconds or until the
+     /// next tap.
+     fn focus_at(&self, x: f64, y: f64, lock: bool) -> bool {
+diff --git a/src/widgets/camera_tools.rs b/src/widgets/camera_tools.rs
+index 37144de..ad252d9 100644
+--- a/src/widgets/camera_tools.rs
++++ b/src/widgets/camera_tools.rs
+@@ -295,6 +295,21 @@ impl CameraTools {
+         self.update_active_lens();
+     }
+ 
++    pub fn select_next_lens(&self) {
++        let imp = self.imp();
++        if !imp.lens_box.is_visible() || !imp.lens_box.is_sensitive() {
++            return;
++        }
++        let next = {
++            let lenses = imp.lenses.borrow();
++            let current = lenses.iter().position(|(_, _, button)| button.is_active());
++            current.map(|i| lenses[(i + 1) % lenses.len()].1.clone())
++        };
++        if let Some(camera) = next {
++            self.emit_by_name::<()>("lens-selected", &[&camera]);
++        }
++    }
++
+     fn on_lens_clicked(&self, camera: &aperture::Camera) {
+         let imp = self.imp();
+         let viewfinder = imp.viewfinder.get().unwrap();

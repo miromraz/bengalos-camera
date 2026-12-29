@@ -1,0 +1,54 @@
+--- a/sunfish/camera-demo/camera.py
++++ b/sunfish/camera-demo/camera.py
+@@ -70,11 +70,10 @@
+ EIS_CALIBRATION = Path("/usr/share/sunfish-shot/eis.cal")
+ # The stock filter's numbers: private, installed on the phone, in no package.
+ EIS_TUNING = Path("/usr/share/sunfish-shot/eis.tuning")
+-# 26 frames of delay and the whole frame of the sensor: recording branch only.
++# 26 frames of delay, 13 at 4K, and the whole frame of the sensor: recording branch only.
+ STABILISER = 'sunfisheis calibration="{}" tuning="{}" output-width={} output-height={} readout={}'
+-# The ms from the first to the last row; 0: as in the calibration, 2016x1136. Stock stabilises 4K30 too (23.89),
+-# but here a picture takes 29 of its 33 ms, and with a photo in between two were lost.
+-STABILISED = {"1080p30": 0, "1080p60": 0}
++# The ms from the first to the last row, if the frames do not say it; 0: as in the calibration, 2016x1136.
++STABILISED = {"1080p30": 0, "1080p60": 0, "4K30": 23.89}
+ # Written by the integrator once a sensor mode has been measured on the phone:
+ # {"version": 1, "rear": {"1080p60": [W, H], "4K30": [..], "1080p120": [..], "720p240": [..]},
+ #  "front": {..}}.  With "1080p30" recordings use that picture in place of 2016x1136: 2400x1352 is
+@@ -313,12 +312,12 @@
+     'videoflip method=clockwise ! videoconvert ! video/x-raw,format=GRAY8 ! '
+     'appsink name=facesink max-buffers=1 drop=true sync=false async=false '
+ )
+-# One frame of a recording as a photo. The camera has four buffers, so the frame is copied at
+-# once and converted later.
++# One frame of a recording as a photo. The camera needs its few buffers back, so the frame is
++# copied at once and converted later.
+ RECORD_STILL = ('camera. ! ' + LEAKY + 'valve name=stillvalve drop=true '
+                 'drop-mode=forward-sticky-events ! '
+-                # Not an appsink: that keeps its last buffer, here one of the camera's four,
+-                # until the next one comes. 60 fps does not run on three.
++                # Not an appsink: that keeps its last buffer, here one of the camera's,
++                # until the next one comes.
+                 'fakesink name=still signal-handoffs=true enable-last-sample=false '
+                 'sync=false async=false ')
+ # The film of a panorama: the middle half of every frame, the full length of the phone,
+--- a/sunfish/camera-demo/test_modes.py
++++ b/sunfish/camera-demo/test_modes.py
+@@ -1318,7 +1318,7 @@
+                              ("1080p30", "30/1", (1920, 1080))):
+         w.quality_buttons[name].emit("clicked")
+         assert w.zoom_scale.get_sensitive() == (name != "4K30")
+-        assert w.stabilise.get_sensitive() == (name != "4K30")  # too slow for 4K
++        assert w.stabilise.get_sensitive()
+         w.stabilise.set_active(True)
+         before = set(a.files("*.mp4"))
+         a.shoot()
+@@ -1328,7 +1328,7 @@
+         crop = w.view.pipeline.get_by_name("zoom")  # the whole view
+         assert not any(crop.get_property(side) for side in ("left", "right", "top", "bottom")), name
+         # Told the size of the clip.
+-        assert (w.view.pipeline.get_by_name("steady {}x{} 0".format(*size)) is not None) == (name != "4K30")
++        assert w.view.pipeline.get_by_name("steady {}x{} {}".format(*size, 23.89 if name == "4K30" else 0)) is not None
+         # The encoder is told the true rate.
+         assert not [e for e in iterate(w.view.pipeline) if e.get_factory().get_name() == "capssetter"]
+         valve = w.view.pipeline.get_by_name("leadin")
