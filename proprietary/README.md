@@ -2,6 +2,19 @@
 
 The [Pixel 4a LTE manifest](sunfish.json) and [Galaxy A52 4G manifest](a52q.json) identify the exact camera files used for the checks below. Each entry is an Android path and a SHA-256 digest. The repository includes the file lists and readers. Supply your own local copies where your license permits.
 
+## Where to get the camera files
+
+**Pixel 4a LTE (sunfish).** Google lists two [Android 13 driver packages](https://developers.google.com/android/drivers#sunfish) for build `TQ3A.230805.001.S1`. Review the terms on that page before downloading. These links go directly to Google.
+
+| Archive | SHA-256 of the download |
+| --- | --- |
+| [Google vendor image](https://dl.google.com/dl/android/aosp/google_devices-sunfish-tq3a.230805.001.s1-2a7bf157.tgz) | `f82c4214524f0d1f85e9ad7b2a23ddaed0b402cabc5b01533a61dcd1adb7d80f` |
+| [Qualcomm hardware package, including camera components](https://dl.google.com/dl/android/aosp/qcom-sunfish-tq3a.230805.001.s1-377dd9d9.tgz) | `ada7a75c8cd7d09897ed25426cf7f9a3f98255eaedc43ff72aefb7db35cd0cc4` |
+
+Archive checksums identify the downloads. Use the checker below on an unpacked Android tree to see which of the 23 reference files match. Coverage of all 23 files in these two packages is unverified.
+
+**Galaxy A52 4G (a52q).** The [LineageOS downloads page](https://download.lineageos.org/devices/a52q/builds) listed newer builds on 29 December 2026. The reference build `lineage-23.2-20260921-nightly-a52q-signed.zip` was no longer listed. The five multi-frame libraries came from Samsung build `A525FXXSCFYF1`. No matching public download for that group was verified. Check each group separately if you have local copies.
+
 ## Check a local Android tree
 
 From the root of this repository, use Python 3.11 or newer on Linux. List the expected files without opening a device or downloading anything.
