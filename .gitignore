@@ -27,3 +27,14 @@ __pycache__/
 /private/
 /captures/
 /profiles/
+
+# Keep Android files and decoded camera data outside the repository.
+/vendor/
+/system/
+CAMERA_ICP.elf
+proprietary/vendor/
+proprietary/system/
+proprietary/*.yaml
+proprietary/*.json
+!proprietary/sunfish.json
+!proprietary/a52q.json

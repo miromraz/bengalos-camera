@@ -2,6 +2,8 @@
 
 Start here to follow a photo from the camera app to a Linux driver on the **Google Pixel 4a LTE** or **Samsung Galaxy A52 4G**. For a first experiment without a phone, build [the burst processor](https://github.com/miromraz/hdrplus) and run its synthetic tests.
 
+Already have the Android camera files? The [proprietary camera inputs guide](proprietary/README.md) lists the exact versions by SHA-256, checks a local copy and shows how to read sensor tuning offline. The binaries themselves stay on your machine.
+
 ## What you can run · 29 December 2026
 
 | Device | Public source | Limits |

@@ -1,0 +1,33 @@
+{
+  "firmware": {
+    "vendor/firmware/CAMERA_ICP.elf": "c1ebae1b18ddf3bbb5cf6dc1b08f57c06a8726d428762349e6a3a9e52596c8d3"
+  },
+  "algorithms": {
+    "vendor/lib64/libgcam_ae.so": "6b13d0887acecaecbfc23df9cff3f13edbd4df81c3c8b5b82e23dc56cedd0852",
+    "vendor/lib64/libgcam_awb.so": "efddfcf99e95f57b36fdb39f4095ba331ef556e728b332bf2d4f68849df0bd71",
+    "vendor/lib64/libgatm_camx_wrapper.so": "0529fe57d3bd3bae68d4b9e75c504528f348d01546f5c51f2a6ea66ec1c5934c",
+    "vendor/lib64/libgatm_core.so": "ebf6c957813af05ea6c7c562ad1a7b9d908bab356f88609d973706e43cb902ed",
+    "vendor/lib64/libdysco_camx_wrapper.so": "b9e32551f3446e568778e2c6863f188c237be3db39dc7e18c1261535a9687fb9",
+    "vendor/lib64/libdysco_core.so": "4a56c2f547e4546ae4300da0f29bda9db805ca5076a41bfb746498029842f7ab",
+    "vendor/lib64/libg3a_gabc.so": "1643db76dcb0827398a6e5e58d1795beb2c20de32dc879d80de674e2e9b029ab",
+    "vendor/lib64/libg3a_gaf_v2.so": "36f88107f6030d95db82ecb747889feb3b3b764deb5cb1c9ec7b47240632cf82",
+    "vendor/lib64/libg3a_ghawb.so": "dd1f85a1de38b44ae2b0b18906ccf1745f8a26efef173e34554dc74cd97005da"
+  },
+  "rear": {
+    "vendor/lib64/com.google.af.tuning.imx363.so": "cfc8cafb20d7f7eb89a7b5580a8722c83caef5993d4104632811195d1ea477ac",
+    "vendor/lib64/camera/com.google.gabc.tuning.imx363.so": "88b8a1e6332fa10b8f03ba65aa4fffca9db1d9ec88efdff7e62c35e4fae62a66",
+    "vendor/lib64/camera/com.google.ghawb.tuning.imx363.so": "137a6dbfc9cc342c2da244ba3d5ca14f50ee8bf80533c23f94f87653dc44bd12",
+    "vendor/lib64/camera/com.google.tuned.s5_imx363.bin": "1e9602320e8b6f737156a3282b7b03136a768fc6453999d0ea4c0c4a3d96fad9",
+    "vendor/lib64/camera/ghawb_para_lut_imx363.bin": "6791d8167c88411c622f2b7d24f862201568a7a98473758fbe759ae9d2704d04",
+    "vendor/lib64/camera/com.qti.sensormodule.metric_imx363.bin": "3302dee5856213550937de1c3a08402600b7e25e2a355c6a6ba6e4489bb532bc",
+    "vendor/lib64/camera/com.qti.sensor.imx363.so": "6ee51e3a744b68bf4feec1e40b2268e61806d47205c2ef2f7ffb602c1efb4320"
+  },
+  "front": {
+    "vendor/lib64/camera/com.google.gabc.tuning.imx355.so": "22754fc4369deafbe0b51b2d81f06ec29e9b8a652fe4c2b8275b89ae2cabdb66",
+    "vendor/lib64/camera/com.google.ghawb.tuning.imx355.so": "9c44166cf5cc0bdd7ec87828ef078e6c63ff87242779a92fdf246b1f7c06af5b",
+    "vendor/lib64/camera/com.google.tuned.s5_imx355.bin": "395d46d4cbe7fc26ead46aac68a7e928ac465eee2fbf324d7262ca953c572043",
+    "vendor/lib64/camera/ghawb_para_lut_imx355.bin": "59f60f20130117f001347b1f2937408447246f81f7ca9952ba732edba226f365",
+    "vendor/lib64/camera/com.qti.sensormodule.primax_imx355.bin": "2ffbe5f751c3e6a56533dfd220d8c0335e6c710227cf5a1cb81f7d9b40076c9c",
+    "vendor/lib64/camera/com.qti.sensor.imx355.so": "ceaac8acf13bbeee233d02ef2330d7b5ef8b9764dd23adba18320457c279d9de"
+  }
+}

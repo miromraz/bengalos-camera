@@ -1,0 +1,35 @@
+{
+  "firmware": {
+    "vendor/firmware/CAMERA_ICP.elf": "64483989621d6c3b0ecb0043d3764dbdf367bddf7526c018ff26ea4d0bf5cad9"
+  },
+  "3a": {
+    "vendor/lib/hw/camera.qcom.so": "11c0855a35bfc64c2ab19bae06923966061cab660bd12cebae923628f5b8e44d",
+    "vendor/lib/camera/components/com.qti.stats.aec.so": "8b6e4f7ddbae002fdf3b64ddaa49f62a9535a56a9589dd078c7fb39f54455c99",
+    "vendor/lib/camera/components/com.qti.stats.af.so": "3278ca3222071632c9027bc2bb08bca3f2d15c51ccde62b24c959dfec72a3dae",
+    "vendor/lib/camera/components/com.qti.stats.awb.so": "9f063af3b12c087adfda84b0ff277db5bfb84b41611e8a36ba0eff1640917660",
+    "vendor/lib/camera/components/com.qti.stats.haf.so": "49d03b36258eba625b56016bf291990dc02b4ea850942442df9e2efb3b2c6c51",
+    "vendor/lib/camera/components/com.qti.stats.hafoverride.so": "b0d7e9c471264a775169f0957aa52546b8eda397c2f36590e2cfb49ecb97c3a8",
+    "vendor/lib/camera/components/com.qti.stats.pdlib.so": "41eb5a2dd22557e0c018ca43f3659793fe47c9cfc01d4af19b40af7dbb114ac7",
+    "vendor/lib/camera/components/com.wrapper.stats.af.so": "62d68182bd14320fc258226b4a7a0d8c6f6593fd75474886cafe5a342332028d",
+    "vendor/lib/libcamera_nn_stub.so": "a9ea265362d2530d97fb4a59474b3e7f72bf05e263b24c66a8f5da10c3e0aec9",
+    "vendor/lib/libcamxfdalgov8.so": "1face7a7160905c6c6ae84ec2a9ed15e908ea16cbca662f8aee70d104e05c1b9",
+    "vendor/lib/libcamxfdengine.so": "a30cbf7854da87b13ab3cd5c41b01ca1a074b59553b348e3b77d8127874b2039",
+    "vendor/lib/libcamxstatscore.so": "e863b93aee6c93825eb47dbbcf8708649570cdc59f82ed458941e66d10a44ba6",
+    "vendor/lib/libcamxtintlessalgo.so": "4ae9c2874b3dcd5f69ff95221dca21d996bfba500d6d0cd55dd4e855f046d5bd",
+    "vendor/lib/libqcwrappercommon.so": "d20f05d14a28687deb64fab3c29e706017527d59f802c518817cca15d06e39f8"
+  },
+  "tuning": {
+    "vendor/lib/camera/com.samsung.tuned.lsi_s5kgw1p.bin": "d2698921503c101645b6726425dc60c8f41e81d32068511735a50343417ca90b",
+    "vendor/lib/camera/com.samsung.tuned.sony_imx616.bin": "c65219611687ded58a8b85908e25738d53292d09e22f98a83d061f51aa3482b5",
+    "vendor/lib/camera/com.samsung.tuned.lsi_s5k3l6.bin": "958f49a9ea3f2de0722714db2e9a5da19b9ead11c8c200c59f40a24dfc58aca4",
+    "vendor/lib/camera/com.samsung.tuned.lsi_gc5035_macro.bin": "7d1e9044eb8740c8c044b6c825eab4ee5362d5d29ca0e788abe06f9ad7c1ac61",
+    "vendor/lib/camera/com.samsung.tuned.lsi_gc5035.bin": "6e0f27355570738545082bfddcd661045b4b47f83dc3bbf78e205a63094985e0"
+  },
+  "multiframe": {
+    "system/lib64/libarcsoft_super_night_raw.so": "c2d99e1502649fab5f6f91b86927167ffed9e467cd4ea15e4d0f51cfa8da2fae",
+    "system/lib64/libswregistrationalgo.so": "28a8e892b842b61f12ad92316b798e4a3c777f4d2e67a9a8d455fae02fd01b53",
+    "system/lib64/libhigh_dynamic_range.arcsoft.so": "de6411a1097631c67b76cb9cdebd63b7098360343b26e43b5a7e52c5e1be7706",
+    "system/lib64/liblow_light_hdr.arcsoft.so": "3483fef055d37d946d4f090ebaa80a7d3e712e6765602103d0018445ded6266c",
+    "system/lib64/libmpbase.so": "6502e6e933af80148a57ff7c6028a411be4b91841ac6e752fe8e194d0a603f25"
+  }
+}
